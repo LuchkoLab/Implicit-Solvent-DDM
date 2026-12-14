@@ -100,14 +100,51 @@ def band_restraint_energy(rmsd_series, tolerance, force_constant, r1=-10.0, r2=0
         If the groups disagree on frame count, which would silently corrupt every window.
     """
     scales = scales or {}
+    anchors = {
+        name: (tolerance * scales.get(name, 1.0), force_constant) for name in rmsd_series
+    }
+    return group_restraint_energy(rmsd_series, anchors, r1=r1, r2=r2, r4=r4)
+
+
+def group_restraint_energy(rmsd_series, anchors, r1=-10.0, r2=0.0, r4=1000.0):
+    """Total restraint energy per frame when every colvar group carries its own ``(r3, k)``.
+
+    This is the general form: the tolerance ladder shares ``k`` and scales ``r3`` per group, while
+    the force-constant ladder (``conformational_restraint: rmsd``) fixes ``r3`` per group and walks
+    ``k``. Both go through ``IntermediateStateArgs.rmsd_group_anchors``, the same table the MD
+    ``cv.in`` is rendered from.
+
+    Parameters
+    ----------
+    rmsd_series : dict of str to array_like
+        Per-frame CV values keyed by group name, all the same length and frame order.
+    anchors : dict of str to tuple of float
+        ``(r3, k)`` per group, in Angstrom and kcal/mol/A^2. Must cover every group in
+        ``rmsd_series``.
+    r1, r2, r4 : float, optional
+        Remaining anchor positions, shared by every group.
+
+    Returns
+    -------
+    numpy.ndarray
+        Total restraint energy per frame, kcal/mol.
+
+    Raises
+    ------
+    ValueError
+        If the groups disagree on frame count, if the series is empty, or if a group has no
+        anchor -- each of which would silently corrupt every window it touches.
+    """
     lengths = {name: np.asarray(values).size for name, values in rmsd_series.items()}
     if len(set(lengths.values())) > 1:
         raise ValueError(f"colvar groups disagree on frame count: {lengths}")
+    missing = [name for name in rmsd_series if name not in anchors]
+    if missing:
+        raise ValueError(f"no (r3, k) anchor for colvar group(s) {missing}")
     total = None
     for name, values in rmsd_series.items():
-        term = flat_bottom_energy(
-            values, r1=r1, r2=r2, r3=tolerance * scales.get(name, 1.0), r4=r4, k1=force_constant
-        )
+        tolerance, force_constant = anchors[name]
+        term = flat_bottom_energy(values, r1=r1, r2=r2, r3=tolerance, r4=r4, k1=force_constant)
         total = term if total is None else total + term
     if total is None:
         raise ValueError("rmsd_series is empty; nothing to score")

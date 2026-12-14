@@ -1117,7 +1117,8 @@ class RestraintMaker(Job):
 
     def run(self, fileStore):
         fileStore.logToMaster(f"Creating Restraints: conformational network from {self.complex_binding_mode}")
-        rmsd_mode = self.config.intermediate_args.rmsd_mode
+        # Either RMSD ladder replaces the pairwise network with per-window cv.in files.
+        rmsd_mode = self.config.intermediate_args.rmsd_restraints
         conformational_restraints = self.addChildJobFn(
             get_conformational_restraints,
             self.config.endstate_files.complex_parameter_filename,
@@ -1175,8 +1176,7 @@ class RestraintMaker(Job):
                         write_cv_file,
                         self.cv_spec,
                         system,
-                        conformational_force,
-                        self.config.intermediate_args.rmsd_force_constant,
+                        self.config.intermediate_args.rmsd_group_anchors(conformational_force),
                         r1=self.config.intermediate_args.rmsd_r1,
                         r2=self.config.intermediate_args.rmsd_r2,
                         r4=self.config.intermediate_args.rmsd_r4,
@@ -2113,7 +2113,49 @@ def get_rmsd_cv_templates(job, config, complex_prmtop, complex_coordinate, endst
     return job.fileStore.writeGlobalFile(spec_path)
 
 
-def write_cv_file(job, spec_id, system_type, tolerance, force_constant, r1=-10.0, r2=0.0, r4=1000.0):
+def render_cv_text(spec, system_type, anchors, r1=-10.0, r2=0.0, r4=1000.0):
+    """Render one window's ``cv.in`` text from a loaded specification.
+
+    Parameters
+    ----------
+    spec : mapping
+        The ``.npz`` written by :func:`get_rmsd_cv_templates`, already loaded.
+    system_type : {"complex", "receptor", "ligand"}
+        Which leg's group membership and index mapping to use.
+    anchors : dict of str to tuple of float
+        ``(r3, k)`` per group for this window, from ``IntermediateStateArgs.rmsd_group_anchors``.
+    r1, r2, r4 : float, optional
+        Remaining anchor positions, shared by every group.
+
+    Returns
+    -------
+    str
+        One ``&colvar`` block per group the leg carries.
+
+    Raises
+    ------
+    ValueError
+        If a group the leg carries has no anchor.
+    """
+    blocks = ""
+    for name in spec[f"members:{system_type}"]:
+        name = str(name)
+        if name not in anchors:
+            raise ValueError(f"no (r3, k) anchor for colvar group {name!r} of the {system_type} leg")
+        tolerance, force_constant = anchors[name]
+        blocks += render_colvar(
+            spec[f"idx:{system_type}:{name}"],
+            spec[f"ref:{name}"],
+            round(float(tolerance), 4),
+            float(force_constant),
+            r1=r1,
+            r2=r2,
+            r4=r4,
+        )
+    return blocks
+
+
+def write_cv_file(job, spec_id, system_type, anchors, r1=-10.0, r2=0.0, r4=1000.0):
     """Render one window's ``cv.in`` from the shared specification.
 
     Parameters
@@ -2124,10 +2166,8 @@ def write_cv_file(job, spec_id, system_type, tolerance, force_constant, r1=-10.0
         Output of :func:`get_rmsd_cv_templates`.
     system_type : {"complex", "receptor", "ligand"}
         Which leg's group membership and index mapping to use.
-    tolerance : float
-        This window's ``r3``, in Angstrom, before each group's scale is applied.
-    force_constant : float
-        ``anchor_strength`` shared by every group.
+    anchors : dict of str to tuple of float
+        ``(r3, k)`` per group for this window, from ``IntermediateStateArgs.rmsd_group_anchors``.
     r1, r2, r4 : float, optional
         Remaining anchor positions.
 
@@ -2141,19 +2181,7 @@ def write_cv_file(job, spec_id, system_type, tolerance, force_constant, r1=-10.0
         spec_id, userPath=os.path.join(temp_dir, "rmsd_cv_spec.npz")
     )
     spec = np.load(spec_path, allow_pickle=True)
-
-    blocks = ""
-    for name in spec[f"members:{system_type}"]:
-        name = str(name)
-        blocks += render_colvar(
-            spec[f"idx:{system_type}:{name}"],
-            spec[f"ref:{name}"],
-            round(float(tolerance) * float(spec[f"scale:{name}"]), 4),
-            force_constant,
-            r1=r1,
-            r2=r2,
-            r4=r4,
-        )
+    blocks = render_cv_text(spec, system_type, anchors, r1=r1, r2=r2, r4=r4)
 
     out_path = os.path.join(temp_dir, "cv.in")
     with open(out_path, "w") as handle:

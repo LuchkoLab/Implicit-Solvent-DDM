@@ -915,6 +915,18 @@ class IntermediateStateArgs:
     rmsd_r2: float = 0.0
     rmsd_r4: float = 1000.0                     # mirrors the r4=1000 convention of the &rst templates
     rmsd_output_freq: int = 250                 # &pmd output_freq (pmd.txt), MD only
+    # --- RMSD restraint on the FORCE-CONSTANT ladder (conformational_restraint: rmsd). ---
+    # Drop-in replacement for the pairwise network: the ladder is still exponent_conformational_forces
+    # (k = rmsd_force_scale * 2^exponent), so ordering, labels, the anchor and the Boresch distance
+    # ladder are exactly those of pairwise mode. Each colvar group is a flat bottom with a FIXED upper
+    # edge r3 at the edge of its thermal RMSD, so the restraint only trims excursions and saturates
+    # into a hard wall as k grows: its free energy is bounded, unlike a harmonic r3 = 0 anchor, whose
+    # cost grows as (3N - 6)/2 kT ln k and fights thermal vibration.
+    conformational_restraint: str = "pairwise"  # pairwise | rmsd; rmsd_tolerance_windows implies rmsd
+    rmsd_force_scale: float = 1.0               # k_RMSD (kcal/mol/A^2) = scale * 2^exponent
+    rmsd_receptor_tolerance: float = 0.4        # r3 (A) of the receptor group; cb7 heavy atoms sit at 0.3-0.4 A
+    rmsd_ligand_tolerance: float = 0.2          # r3 (A) of the ligand group (its bound conformer)
+    rmsd_site_tolerance: Optional[float] = None  # r3 (A) of the site group; None -> rmsd_receptor_tolerance
     boresch_distance_force_constant: Optional[float] = None  # decoupled Kr; None -> max of the Boresch distance ladder
     # Explicit name for the ladder that releases the Boresch DISTANCE term ($drest in
     # orientational.template). Historically this shared exponent_conformational_forces, because the
@@ -987,6 +999,91 @@ class IntermediateStateArgs:
             pattern already used for ``gb_extdiel_windows``.
         """
         return bool(self.rmsd_tolerance_windows)
+
+    @property
+    def rmsd_restraints(self) -> bool:
+        """Whether NFE RMSD collective variables replace the pairwise conformational network.
+
+        True for both ladders: the tolerance ladder (``rmsd_tolerance_windows``, where the
+        conformational slot carries Angstrom tolerances) and the force-constant ladder
+        (``conformational_restraint: rmsd``, where it keeps carrying 2^exponent spring constants).
+        ``rmsd_mode`` answers the narrower question of which coordinate the slot holds.
+
+        Returns
+        -------
+        bool
+            True when the windows restrain through ``cv.in`` instead of a pairwise ``&rst`` network.
+        """
+        return self.rmsd_mode or self.conformational_restraint == "rmsd"
+
+    def rmsd_group_anchors(self, ladder_value):
+        """Flat-bottom upper edge and spring constant of every colvar group in one window.
+
+        This is the single definition both the MD ``cv.in`` and the post-analysis energy read, so the
+        Hamiltonian AMBER sampled and the one MBAR scores cannot drift apart.
+
+        Parameters
+        ----------
+        ladder_value : float
+            The window's entry in ``conformational_restraints_forces``: an Angstrom tolerance on the
+            tolerance ladder, a spring constant 2^exponent on the force-constant ladder.
+
+        Returns
+        -------
+        dict of str to tuple of float
+            ``(r3, k)`` per group name (``receptor``, ``site``, ``ligand``), in Angstrom and
+            kcal/mol/A^2. Groups a leg does not carry are simply not looked up.
+        """
+        value = float(ladder_value)
+        if self.rmsd_mode:
+            k = float(self.rmsd_force_constant)
+            return {
+                "receptor": (value, k),
+                "site": (value * float(self.rmsd_site_tolerance_scale), k),
+                "ligand": (value * float(self.rmsd_ligand_tolerance_scale), k),
+            }
+        k = float(self.rmsd_force_scale) * value
+        site = self.rmsd_receptor_tolerance if self.rmsd_site_tolerance is None else self.rmsd_site_tolerance
+        return {
+            "receptor": (float(self.rmsd_receptor_tolerance), k),
+            "site": (float(site), k),
+            "ligand": (float(self.rmsd_ligand_tolerance), k),
+        }
+
+    def ladder_value_for_label(self, label):
+        """Map a conformational state label back onto the exact ladder value it was written from.
+
+        Labels are rounded to 3 decimals (``exponent_conformational_forces_list``), so recomputing
+        2^label would score the force-constant ladder at a spring constant up to ~0.03% off the one
+        the MD ran with. Looking the value up instead keeps the post-analysis Hamiltonian exact.
+
+        Parameters
+        ----------
+        label : str or float
+            The conformational part of a state label: an exponent on the force-constant ladder, an
+            Angstrom tolerance on the tolerance ladder.
+
+        Returns
+        -------
+        float
+            The matching entry of ``conformational_restraints_forces``.
+
+        Raises
+        ------
+        ValueError
+            If no ladder entry rounds to the label, which would mean the schedule and the scored
+            trajectories disagree.
+        """
+        target = round(float(label), 3)
+        for value in self.conformational_restraints_forces:
+            value = float(value)
+            key = round(value, 3) if self.rmsd_mode else round(float(np.log2(value)), 3)
+            if key == target:
+                return value
+        raise ValueError(
+            f"conformational state label {label!r} matches no entry of the restraint ladder "
+            f"{list(self.exponent_conformational_forces_list)}"
+        )
 
     def _init_rmsd_schedule(self):
         """Collapse the RMSD tolerance ladder into the conformational schedule slots.
@@ -1137,10 +1234,24 @@ class IntermediateStateArgs:
         if any(not 0.0 < lam < 1.0 for lam in self.lj_scale_windows):
             raise ValueError(f"lj_scale_windows must lie strictly between 0 and 1, got {self.lj_scale_windows}")
 
-        if self.rmsd_mode and (self.receptor_ramp_mask or self.unrestrained_receptor_mask):
+        if self.conformational_restraint not in ("pairwise", "rmsd"):
+            raise ValueError(
+                "conformational_restraint must be 'pairwise' or 'rmsd', got "
+                f"{self.conformational_restraint!r}"
+            )
+        if self.rmsd_mode:
+            # the tolerance ladder is an RMSD restraint by construction
+            self.conformational_restraint = "rmsd"
+        if float(self.rmsd_force_scale) <= 0.0:
+            raise ValueError(f"rmsd_force_scale must be > 0, got {self.rmsd_force_scale}")
+        for name in ("rmsd_receptor_tolerance", "rmsd_ligand_tolerance", "rmsd_site_tolerance"):
+            value = getattr(self, name)
+            if value is not None and float(value) < 0.0:
+                raise ValueError(f"{name} is a distance and cannot be negative, got {value}")
+        if self.rmsd_restraints and (self.receptor_ramp_mask or self.unrestrained_receptor_mask):
             raise ValueError(
                 "receptor_ramp_mask and unrestrained_receptor_mask act on the pairwise network, "
-                "which rmsd_tolerance_windows replaces"
+                "which the RMSD restraint replaces"
             )
         self.screening_windows = sorted({float(s) for s in self.screening_windows})
         if any(not 0.0 < s < 1.0 for s in self.screening_windows):
@@ -1487,8 +1598,8 @@ class Config:
             drop("screening", "screening windows need decouple_in_solvent")
         else:
             drop("dielectric", "the in-solvent cycle has no GB-dielectric band")
-        if args.rmsd_mode:
-            drop("restraint", "restraint insertion is not supported with rmsd_tolerance_windows")
+        if args.rmsd_restraints:
+            drop("restraint", "restraint insertion is not supported with RMSD restraints")
 
     def _config_sanity_check(self):
         """

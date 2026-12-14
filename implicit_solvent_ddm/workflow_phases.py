@@ -69,9 +69,9 @@ def setup_workflow_components(job: JobFunctionWrappingJob, config: Config):
         Job containing all setup components
     """
     # Generate MD input files for intermediate states
-    # RMSD mode: the two MD mdins get infe=1 + a &pmd block pointing at the per-window cv.in. The
-    # imin=5 scoring mdins deliberately do NOT -- the restraint term is added analytically.
-    nfe_cv_file = "cv.in" if config.intermediate_args.rmsd_mode else None
+    # RMSD restraints (either ladder): the two MD mdins get infe=1 + a &pmd block pointing at the
+    # per-window cv.in. The imin=5 scoring mdins deliberately do NOT -- the term is added analytically.
+    nfe_cv_file = "cv.in" if config.intermediate_args.rmsd_restraints else None
     mdins = job.addChildJobFn(
         get_mdins,
         config.intermediate_args.mdin_intermediate_file,
@@ -480,7 +480,7 @@ def setup_intermediate_simulations(job, decomposition_jobs, endstate_jobs, confi
                     generate_extdiel_mdin,
                     user_mdin_ID=config.intermediate_args.mdin_intermediate_file,
                     gb_extdiel=dielectric,
-                    nfe_cv_file="cv.in" if config.intermediate_args.rmsd_mode else None,
+                    nfe_cv_file="cv.in" if config.intermediate_args.rmsd_restraints else None,
                     nfe_output_freq=config.intermediate_args.rmsd_output_freq,
                 ).rv(),
             )
@@ -498,7 +498,7 @@ def setup_intermediate_simulations(job, decomposition_jobs, endstate_jobs, confi
                     generate_extdiel_mdin,
                     user_mdin_ID=config.intermediate_args.mdin_intermediate_file,
                     gb_extdiel=dielectric,
-                    nfe_cv_file="cv.in" if config.intermediate_args.rmsd_mode else None,
+                    nfe_cv_file="cv.in" if config.intermediate_args.rmsd_restraints else None,
                     nfe_output_freq=config.intermediate_args.rmsd_output_freq,
                 ).rv(),
             )

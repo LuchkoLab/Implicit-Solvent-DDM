@@ -572,8 +572,8 @@ def extend_schedule(config, insertions: dict):
     old = config.intermediate_args
     restraint = insertions.get("restraint", [])
     if restraint:
-        if old.rmsd_mode:
-            raise ValueError("ALS restraint insertion is not supported with rmsd_tolerance_windows")
+        if old.rmsd_restraints:
+            raise ValueError("ALS restraint insertion is not supported with RMSD restraints")
         con = [float(c) for c in old.exponent_conformational_forces]
         orient = [float(o) for o in old.exponent_orientational_forces]
         distance = (None if old.exponent_boresch_distance_forces is None

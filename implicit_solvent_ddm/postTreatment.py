@@ -11,7 +11,7 @@ import pandas as pd
 from toil.job import Job
 from implicit_solvent_ddm.get_dirstruct import Dirstruct
 from implicit_solvent_ddm.mdout import min_to_dataframe
-from implicit_solvent_ddm.nfe_energy import band_restraint_energy
+from implicit_solvent_ddm.nfe_energy import group_restraint_energy
 
 from implicit_solvent_ddm.restraints import RestraintMaker
 from typing import Union, Optional
@@ -433,7 +433,8 @@ def create_mdout_dataframe(
         Per-frame collective-variable values keyed by group, for the RMSD restraint. When given, the
         analytic restraint energy is added to ``ENERGY``; see the note at the call site.
     nfe_params : dict, optional
-        ``force_constant``, ``r1``, ``r2``, ``r4`` and optional per-group ``scales``.
+        ``anchors`` (per-group ``(r3, k)`` keyed by the rounded conformational state label) and the
+        shared ``r1``, ``r2``, ``r4``; built by ``IntermediateRunner._rmsd_post_analysis_inputs``.
     endstate_label : str, optional
         State label that carries no restraint, so no bias is added to it.
 
@@ -474,21 +475,25 @@ def create_mdout_dataframe(
     # would make every band window the same Hamiltonian, giving overlap 1 and a restraint dG of 0.
     # the flat-bottom endstate pair (no_flat_bottom / endstate) is never RMSD-restrained
     if rmsd_series is not None and run_args["state_label"] not in (endstate_label, "no_flat_bottom"):
-        tolerance = float(run_args["conformational_restraint"])
+        label = round(float(run_args["conformational_restraint"]), 3)
+        anchors = nfe_params["anchors"].get(label)
+        if anchors is None:
+            raise ValueError(
+                f"no RMSD anchors for conformational state {label}; known states "
+                f"{sorted(nfe_params['anchors'])}"
+            )
         series_length = len(next(iter(rmsd_series.values())))
         if series_length != len(data):
             raise ValueError(
                 f"rmsd series has {series_length} frames but the mdout has {len(data)}; a silent "
                 "off-by-one here would corrupt every window in the band"
             )
-        data["ENERGY"] = data["ENERGY"] + band_restraint_energy(
+        data["ENERGY"] = data["ENERGY"] + group_restraint_energy(
             rmsd_series,
-            tolerance,
-            nfe_params["force_constant"],
+            anchors,
             r1=nfe_params["r1"],
             r2=nfe_params["r2"],
             r4=nfe_params["r4"],
-            scales=nfe_params.get("scales"),
         )
 
     # data["traj_state_label"] = run_args["traj_state_label"]

@@ -399,10 +399,11 @@ class IntermidateRunner(Job):
             must attach each post-analysis job BENEATH it -- Toil refuses a promise to a job that is
             not a successor of the promising one.
         nfe_params : dict or None
-            Flat-bottom parameters and per-group tolerance scales for ``band_restraint_energy``.
+            ``anchors``: per-group ``(r3, k)`` keyed by the rounded conformational state label, plus
+            the shared ``r1``/``r2``/``r4``, for ``group_restraint_energy``.
         """
         args = self.config.intermediate_args
-        if not args.rmsd_mode:
+        if not args.rmsd_restraints:
             return None, None
         # The runner is constructed with the RestraintMaker itself, so it is the reliable source.
         # Reaching through completed_sim only works when that object is a live Simulation; on the
@@ -418,7 +419,7 @@ class IntermidateRunner(Job):
             # same Hamiltonian, so MBAR returns overlap ~1 and a restraint dG of ~0 -- a plausible
             # number that is simply wrong, rather than an error anyone would notice.
             raise RuntimeError(
-                "rmsd_mode is on but no collective-variable specification reached post-analysis for "
+                "RMSD restraints are on but no collective-variable specification reached post-analysis for "
                 f"{completed_sim.system_type}; the restraint term could not be reconstructed"
             )
         series_job = self.addChild(
@@ -430,16 +431,17 @@ class IntermidateRunner(Job):
                 md_traj,
             )
         )
+        # Keyed by the label exactly as the state carries it (rounded to 3 decimals), resolved
+        # through the ladder value the MD's cv.in was written from.
+        anchors = {
+            round(float(label), 3): args.rmsd_group_anchors(args.ladder_value_for_label(label))
+            for label in args.exponent_conformational_forces_list
+        }
         return series_job, {
-            "force_constant": args.rmsd_force_constant,
+            "anchors": anchors,
             "r1": args.rmsd_r1,
             "r2": args.rmsd_r2,
             "r4": args.rmsd_r4,
-            "scales": {
-                "receptor": 1.0,
-                "site": args.rmsd_site_tolerance_scale,
-                "ligand": args.rmsd_ligand_tolerance_scale,
-            },
         }
 
     def only_post_analysis(self, completed_sim: Simulation, md_traj, fileStore):
