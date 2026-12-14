@@ -113,6 +113,7 @@ old_repo/
 
 # test and analysis outputs
 mdgb/
+mdgb_rmsd/
 toilWorkflowRun/
 .block_mbar_cache/
 *_work/
