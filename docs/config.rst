@@ -709,7 +709,40 @@ RMSD collective-variable restraints (Experimental)
 .. warning::
 
    Experimental. The RMSD collective-variable restraint and every ``rmsd_*`` key below may change
-   in later releases. The mode is off unless ``rmsd_tolerance_windows`` is non-empty.
+   in later releases. The mode is off unless ``conformational_restraint: rmsd`` is set or
+   ``rmsd_tolerance_windows`` is non-empty.
+
+This mode replaces the pairwise conformational network with best-fit RMSD collective variables
+(AMBER NFE ``&pmd`` / ``MULTI_RMSD``), one per restrained group (receptor, ligand, and an optional
+binding site), each under a flat-bottom umbrella: zero up to ``r3``, then ``0.5*k*(RMSD - r3)^2``.
+AMBER cannot score ``infe=1`` at ``imin=5``, so the restraint energy of every frame in every state
+is added analytically from the per-frame RMSD (``implicit_solvent_ddm.nfe_energy``). There are two
+ways to walk the band.
+
+**Force-constant ladder** (``conformational_restraint: rmsd``). ``r3`` is fixed per group and the
+spring constant follows the existing ladder, ``k = rmsd_force_scale * 2**exponent`` over
+``exponent_conformational_forces``. Window count, ordering, state labels, the anchor and the Boresch
+distance ladder are exactly those of the pairwise network, so an existing config switches form by
+adding one key, and the same ladder can be thinned afterwards.
+
+.. code-block:: yaml
+
+    workflow:
+        intermediate_states_arguments:
+            conformational_restraint: rmsd
+            exponent_conformational_forces: [-8, -6.286, -4.571, -2.857, -1.143, 0.571, 2.286, 4]
+            exponent_orientational_forces:  [-4, -2.286, -0.571, 1.143, 2.857, 4.571, 6.286, 8]
+            rmsd_force_scale: 8.0          # k at the anchor = 8 * 2**4 = 128 kcal/mol/A^2
+            rmsd_receptor_tolerance: 0.4   # r3 of the receptor group, Angstrom
+            rmsd_ligand_tolerance: 0.2     # r3 of the ligand group, Angstrom
+
+Set each ``r3`` near the edge of that group's thermal RMSD in the bound endstate, against the
+restraint reference. A wall there costs little where the group already sits and acts as a hard
+wall once ``k`` is large, so the top windows of the ladder converge on the same state.
+
+**Tolerance ladder** (``rmsd_tolerance_windows``). ``k`` is fixed and the ladder moves ``r3``. Once
+``r3`` exceeds the free ensemble's own fluctuation the restraint energy is zero, so the loosest
+window is the unrestrained endstate.
 
 .. code-block:: yaml
 
@@ -721,13 +754,7 @@ RMSD collective-variable restraints (Experimental)
             rmsd_force_constant: 10.0
             rmsd_reference_source: restraint_reference
 
-This mode replaces the pairwise conformational network with one best-fit RMSD collective variable
-(AMBER NFE ``&pmd`` / ``MULTI_RMSD``) under a flat-bottom umbrella. The ladder moves the upper edge
-``r3`` of the flat bottom at a fixed force constant. Once ``r3`` exceeds the free ensemble's own
-fluctuation the restraint energy is zero, so the loosest window is the unrestrained endstate. The
-restraint energies across the band are computed analytically from the per-frame RMSD
-(``implicit_solvent_ddm.nfe_energy``). A worked CB7 setup is in
-``script_examples/cb7_rmsd_restraints.md``.
+A worked CB7 setup is in ``script_examples/cb7_rmsd_restraints.md``.
 
 .. list-table::
    :header-rows: 1
@@ -737,16 +764,39 @@ restraint energies across the band are computed analytically from the per-frame 
      - Type
      - Default
      - Meaning
+   * - ``conformational_restraint``
+     - str
+     - ``pairwise``
+     - ``pairwise`` (the distance network) or ``rmsd`` (RMSD colvars on the force-constant
+       ladder). A non-empty ``rmsd_tolerance_windows`` sets it to ``rmsd``.
+   * - ``rmsd_force_scale``
+     - float
+     - ``1.0``
+     - Force-constant ladder: ``k = rmsd_force_scale * 2**exponent`` in kcal/mol/Angstrom^2.
+       Must be positive.
+   * - ``rmsd_receptor_tolerance``
+     - float
+     - ``0.4``
+     - Force-constant ladder: ``r3`` of the receptor group in Angstrom, the same in every window.
+   * - ``rmsd_ligand_tolerance``
+     - float
+     - ``0.2``
+     - Force-constant ladder: ``r3`` of the ligand group in Angstrom.
+   * - ``rmsd_site_tolerance``
+     - float or null
+     - ``null``
+     - Force-constant ladder: ``r3`` of the binding-site group. ``null`` uses
+       ``rmsd_receptor_tolerance``.
    * - ``rmsd_tolerance_windows``
      - list of float
      - ``[]`` (off)
-     - ``r3`` ladder in Angstrom. Needs at least two distinct values, none negative, and the same
-       length as ``exponent_orientational_forces``, which must be non-decreasing. Stored
-       weakest first (descending); the smallest value is the anchor.
+     - Tolerance ladder: ``r3`` in Angstrom. Needs at least two distinct values, none negative,
+       and the same length as ``exponent_orientational_forces``, which must be non-decreasing.
+       Stored weakest first (descending); the smallest value is the anchor.
    * - ``rmsd_force_constant``
      - float
      - ``10.0``
-     - Force constant in kcal/mol/Angstrom^2, the same in every window.
+     - Tolerance ladder: force constant in kcal/mol/Angstrom^2, the same in every window.
    * - ``rmsd_reference_source``
      - str
      - ``restraint_reference``
@@ -764,7 +814,7 @@ restraint energies across the band are computed analytically from the per-frame 
    * - ``rmsd_ligand_tolerance_scale``
      - float
      - ``1.0``
-     - Ligand ``r3`` = scale x receptor ``r3``.
+     - Tolerance ladder: ligand ``r3`` = scale x receptor ``r3``.
    * - ``rmsd_site_cutoff``
      - float or null
      - ``null``
@@ -773,7 +823,7 @@ restraint energies across the band are computed analytically from the per-frame 
    * - ``rmsd_site_tolerance_scale``
      - float
      - ``1.0``
-     - Site ``r3`` = scale x global ``r3``.
+     - Tolerance ladder: site ``r3`` = scale x global ``r3``.
    * - ``rmsd_site_atoms``
      - str
      - ``heavy``
@@ -805,13 +855,14 @@ restraint energies across the band are computed analytically from the per-frame 
      - ``[]``
      - Reserved ALS candidate pool in Angstrom; no effect for the same reason.
 
-In RMSD mode ``exponent_conformational_forces`` no longer drives a conformational network but must
-still be present; it may be an empty list. The Boresch distance ladder then comes from
-``exponent_boresch_distance_forces``, else ``exponent_conformational_forces``, else the
-orientational ladder plus ``boresch_distance_offset`` (see
-`Boresch anchors and distance ladder`_). ``long_restraint_window_ns`` applies to the widest
-tolerance. ``unrestrained_receptor_mask`` and ``receptor_ramp_mask`` cannot be used, and ALS drops
-the ``restraint`` band.
+On the force-constant ladder ``exponent_conformational_forces`` sets the RMSD springs and, as in
+pairwise mode, the Boresch distance ladder (unless ``exponent_boresch_distance_forces`` is given).
+On the tolerance ladder it no longer drives anything but must still be present; it may be an empty
+list. The Boresch distance ladder then comes from ``exponent_boresch_distance_forces``, else
+``exponent_conformational_forces``, else the orientational ladder plus ``boresch_distance_offset``
+(see `Boresch anchors and distance ladder`_). ``long_restraint_window_ns`` applies to the weakest
+window. In either RMSD mode ``unrestrained_receptor_mask`` and ``receptor_ramp_mask`` cannot be
+used, and ALS drops the ``restraint`` band.
 
 Intermediate mdin template
 --------------------------
