@@ -7,6 +7,8 @@ import logging
 import os
 import os.path
 import re
+import socket
+import sys
 import time
 
 from pathlib import Path
@@ -16,6 +18,7 @@ import yaml
 from toil.common import Toil
 from toil.job import Job, JobFunctionWrappingJob
 
+from implicit_solvent_ddm import status
 from implicit_solvent_ddm.config import Config
 from implicit_solvent_ddm.workflow_phases import (
     setup_workflow_components,
@@ -401,6 +404,46 @@ def main():
     ).touch()
 
     options.logFile = f"{config.system_settings.top_directory_path}/{complex_name}_job_{job_number:03}.txt"
+    # Toil's message bus (every job issued, finished, or given up on) next to the log, for the job
+    # monitor. Toil's default is a temp file on the compute node, which the login node can't read.
+    if getattr(options, "write_messages", None) is None:
+        options.write_messages = (
+            f"{config.system_settings.top_directory_path}/{complex_name}_job_{job_number:03}.bus"
+        )
+    # Status events for the job monitor; Toil workers inherit the path through the environment.
+    status.configure(
+        f"{config.system_settings.top_directory_path}/{complex_name}_job_{job_number:03}.status"
+    )
+    status.emit(
+        "run_start",
+        complex=complex_name,
+        attempt=job_number,
+        slurm_job_id=os.environ.get("SLURM_JOB_ID"),
+        log_file=options.logFile,
+        restart=bool(options.restart),
+        md_only=config.workflow.md_only,
+        post_analysis_only=config.workflow.post_analysis_only,
+        adaptive_lambda=config.workflow.adaptive_lambda,
+        endstate_method=config.endstate_method.endstate_method_type,
+        endstate_label=config.endstate_method.endstate_state_label,
+        # What the restraint-ladder values mean, so the monitor can label them: "force" -> 2^p spring
+        # constants, "rmsd" -> RMSD tolerances r3 in Angstrom (the same test matrix_order uses).
+        restraint_coordinate="rmsd" if config.intermediate_args.rmsd_mode else "force",
+    )
+    # How to open the job monitor from a laptop (see implicit_solvent_ddm/monitor.py).
+    port = 8000 + os.getuid() % 1000
+    host = os.environ.get("SLURM_SUBMIT_HOST") or socket.gethostname()
+    repo = Path(__file__).resolve().parents[1]
+    hint = (
+        "[MONITOR] On your laptop run:\n"
+        # -t: closing ssh (or Ctrl-C) then stops the monitor instead of leaving it on the port.
+        f"  ssh -t -L {port}:localhost:{port} {os.environ.get('USER', '<user>')}@{host} "
+        f"env PYTHONPATH={repo} {sys.executable} -m implicit_solvent_ddm.monitor "
+        f"{config.system_settings.top_directory_path} --port {port}\n"
+        f"then open http://localhost:{port} (use your own ssh alias if {host} is cluster-internal)"
+    )
+    print(hint, flush=True)
+    logger.info(hint)
     # Pin windows_per_gpu GPU windows per Slurm-allocated GPU and stop the leader environment
     # from clobbering each worker's per-job GPU assignment (Toil single_machine).
     windows_per_gpu = config.system_settings.windows_per_gpu
@@ -423,8 +466,8 @@ def main():
                 "'nvidia-cuda-mps-control -d'.",
                 flush=True,
             )
-    # setup toil workflow
-    with Toil(options) as toil:
+    # setup toil workflow; recording_run() writes run_end and must come after Toil (see status.py)
+    with Toil(options) as toil, status.recording_run():
         config.workflow.ignore_receptor_endstate = ignore_receptor
 
         # log the performance time

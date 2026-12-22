@@ -12,7 +12,7 @@ from matplotlib.backend_bases import key_press_handler
 from toil.batchSystems import abstractBatchSystem
 from toil.job import FileID, Job, JobFunctionWrappingJob, PromisedRequirement
 
-from implicit_solvent_ddm import block_mbar
+from implicit_solvent_ddm import block_mbar, status
 from implicit_solvent_ddm.config import Config
 from implicit_solvent_ddm.matrix_order import CycleSteps, cycle_steps_from_config
 from implicit_solvent_ddm.postTreatment import create_mdout_dataframe
@@ -499,6 +499,7 @@ class IntermidateRunner(Job):
                 )
                 block_pairs = None
 
+        cells = []  # one per Hamiltonian column, in self.simulations order, for the post_row event
         for post_simulation in self.simulations:
             if block_pairs is not None:
                 target_key = block_mbar.canonical_state_key(
@@ -516,6 +517,7 @@ class IntermidateRunner(Job):
                         "evaluating it rather than dropping the cell"
                     )
                 if not self._column_is_required(source_key, target_key, pairs):
+                    cells.append({"cell": "not_needed"})
                     continue
 
             directory_args = post_simulation.directory_args.copy()
@@ -559,6 +561,7 @@ class IntermidateRunner(Job):
             # exists, so without this guard the same cell (repeated labels) would be recomputed
             # and re-appended -> duplicate MBAR rows ("Index contains duplicates").
             if post_process_job.output_dir in self._loaded_dataframe:
+                cells.append({"cell": "duplicate", "output_dir": post_process_job.output_dir})
                 continue
 
             cached = self._read_cached_cell(post_process_job.output_dir)
@@ -623,7 +626,19 @@ class IntermidateRunner(Job):
                     f"cores={post_process_job.num_cores} gpu=0 end={time.time():.0f} "
                     f"| post_analysis cache-load {post_process_job.directory_args.get('state_label', '')}"
                 )
+            cells.append({
+                "cell": "scheduled" if cached is None else "cached",
+                "output_dir": post_process_job.output_dir,
+            })
             self._loaded_dataframe.append(post_process_job.output_dir)
+
+        # The row's jobs start only after this runner returns, so this lands before any of them.
+        status.emit(
+            "post_row",
+            leg=getattr(self, "monitor_leg", completed_sim.system_type),
+            trajectory=completed_sim.output_dir,
+            cells=cells,
+        )
     
     @staticmethod
     def _read_cached_cell(output_dir) -> Optional[pd.DataFrame]:

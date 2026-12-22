@@ -39,6 +39,22 @@ run_implicit_ddm.py file:/path/to/job-store \
     --workDir /path/to/working/directory
 ```
 
+##  Monitoring a run
+
+Each run prints a `[MONITOR]` line at the top of its Slurm output with the exact command to run on your laptop, for example:
+
+```bash
+ssh -t -L 8123:localhost:8123 you@login-node \
+    env PYTHONPATH=/path/to/Impicit-Solvent-DDM python -m implicit_solvent_ddm.monitor \
+    /path/to/top_directory_path --port 8123
+```
+
+Then open http://localhost:8123. The page lists every ligand in that directory (and one level of subfolders) with the stage it is on. Click a ligand to see each window's MD as a circle (hover for its λ, restraint and MBAR key), each row's re-scoring and the re-scoring matrix. A failed job gets a card with the AMBER error, the command and likely causes; clicking a red circle or ✖ opens the error in the run's log.
+
+- The monitor listens on `127.0.0.1` only and stops when the ssh session closes.
+- The port is `8000 + uid % 1000` unless you pass `--port`. A run with no activity for 30 minutes shows as stalled (`--stall-minutes`).
+- Runs started before the monitor was added have no status events, so they get a log-only view: stage, counts and failure cards, without the window table.
+
 ##  Key Features
 
 - **GPU Acceleration** - CUDA support for faster simulations

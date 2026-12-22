@@ -14,6 +14,7 @@ from typing import Optional, TypedDict, Union
 from toil.common import Toil
 from toil.job import FileID, FunctionWrappingJob, Job
 
+from implicit_solvent_ddm import status
 from implicit_solvent_ddm.get_dirstruct import Dirstruct
 from implicit_solvent_ddm.restraints import RestraintMaker
 
@@ -341,8 +342,33 @@ class Calculation(Job):
                 f"[GPU] {getattr(self, 'system_type', '?')} window "
                 f"CUDA_VISIBLE_DEVICES={run_env.get('CUDA_VISIBLE_DEVICES')!r}"
             )
+        # Phase is inferred from the runtype: post-analysis jobs carry post_analysis=True
+        # (-> "post_analysis"), endstate setup MD has an endstate/minimization runtype, everything
+        # else is the production intermediate MD. Used by the [TIMING] record and the status events.
+        _rt = self.directory_args.get("runtype", "")
+        if self.post_analysis:
+            _phase = "post_analysis"
+        elif any(k in _rt for k in ("endstate", "minimization", "remd", "equil")):
+            _phase = "endstate"
+        else:
+            _phase = "intermediate_md"
+        job_fields = dict(
+            output_dir=self.output_dir,
+            system_type=getattr(self, "system_type", None),
+            phase=_phase,
+            runtype=_rt,
+            gpu=bool(self.CUDA),
+        )
+        status.emit("job_start", **job_fields)
+
         # amber_output = sp.Popen(self.exec_list, stdout=sp.PIPE, stderr=sp.PIPE)
-        amber_output = sp.run(self.exec_list, stdout=sp.PIPE, stderr=sp.PIPE, env=run_env)
+        try:
+            amber_output = sp.run(self.exec_list, stdout=sp.PIPE, stderr=sp.PIPE, env=run_env)
+        except Exception as exc:  # e.g. the executable is missing
+            status.emit(
+                "job_fail", **job_fields, wall_s=round(time.perf_counter() - start, 2), error=repr(exc)
+            )
+            raise
 
         amber_stdout = amber_output.stdout.decode("utf-8")
         amber_stderr = amber_output.stderr.decode("utf-8")
@@ -360,33 +386,36 @@ class Calculation(Job):
         # empty restart list and the run only fell over in the follow-on job that consumed
         # it (REMD's `KeyError: 'incrd'`), pointing at the wrong job.
         if amber_output.returncode != 0:
+            command = " ".join(str(arg) for arg in self.exec_list)
+            mdout_tails = self._mdout_tails()
+            status.emit(
+                "job_fail",
+                **job_fields,
+                wall_s=round(time.perf_counter() - start, 2),
+                returncode=amber_output.returncode,
+                command=command,
+                stderr=amber_stderr.strip()[-2000:],
+                stdout=amber_stdout.strip()[-2000:],
+                mdout_tails=mdout_tails,
+            )
             raise RuntimeError(
                 f"AMBER exited {amber_output.returncode} running "
                 f"{self.directory_args.get('runtype', '?')} in {self.output_dir}\n"
-                f"  command: {' '.join(str(arg) for arg in self.exec_list)}\n"
+                f"  command: {command}\n"
                 f"  stderr: {amber_stderr.strip()[-2000:]}\n"
                 f"  stdout: {amber_stdout.strip()[-2000:]}\n"
-                f"{self._mdout_tails()}"
+                f"{mdout_tails}"
             )
 
-        # Per-job timing record -> parsed by research/timing_report.py into a phase breakdown.
-        # Phase is inferred from the runtype: post-analysis jobs carry post_analysis=True
-        # (-> "post_analysis"), endstate setup MD has an endstate/minimization runtype, everything
-        # else is the production intermediate MD.
+        # Per-job timing record -> parsed by scripts/timing_report.py into a phase breakdown.
         # cores is ~0.1 for GPU windows, so the parser uses the gpu flag (GPU-hours = wall; else CPU-hours
         # = wall*cores). end= is an absolute epoch so the parser can recover parallel-adjusted wall-clock.
         _wall = time.perf_counter() - start
-        _rt = self.directory_args.get("runtype", "")
-        if self.post_analysis:
-            _phase = "post_analysis"
-        elif any(k in _rt for k in ("endstate", "minimization", "remd", "equil")):
-            _phase = "endstate"
-        else:
-            _phase = "intermediate_md"
         fileStore.logToMaster(
             f"[TIMING] phase={_phase} wall_s={_wall:.2f} cores={self.num_cores} "
             f"gpu={int(bool(self.CUDA))} end={time.time():.0f} | runtype={_rt}"
         )
+        status.emit("job_end", **job_fields, wall_s=round(_wall, 2))
 
         # Post-analysis re-score only needs its `mdout`: the follow-on create_mdout_dataframe
         # reads {output_dir}/mdout to build simulation_mdout.parquet.gzip. The re-score's

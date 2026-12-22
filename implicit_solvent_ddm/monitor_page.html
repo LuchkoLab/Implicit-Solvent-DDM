@@ -1,0 +1,1043 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ISDDM monitor</title>
+<!--
+  The ISDDM job monitor page, served by implicit_solvent_ddm/monitor.py at "/".
+  Data comes from the monitor's read-only JSON endpoints (/api/status, /api/toil, ...).
+-->
+<style>
+/* Colours by role. Status colours are fixed in both modes and always come with an icon and a
+   label, never colour alone. Dark values follow the OS setting. */
+:root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --text: #191919;
+  --text-2: #666666;
+  --hairline: #e7e7e7;
+  --border: rgba(11, 11, 11, 0.10);
+  --accent: #257de0;
+  --good: #0aac23;
+  --warning: #fbb315;
+  --serious: #f18a59;
+  --critical: #dc3c3d;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #191919;
+    --text: #efefef;
+    --text-2: #9c9c9c;
+    --hairline: #303030;
+    --border: rgba(255, 255, 255, 0.10);
+    --accent: #338ced;
+  }
+}
+body { margin: 0; background: var(--page); color: var(--text); font-size: 14px; line-height: 1.4; }
+header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 20px 0; }
+.title-row { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+h1 { font-size: 16px; font-weight: 600; margin: 0; }
+.batch { font-weight: 600; }
+.muted { color: var(--text-2); }
+.refreshed { margin-left: auto; color: var(--text-2); font-size: 12px; }
+.counts { display: flex; gap: 16px; flex-wrap: wrap; margin: 8px 0 10px; }
+[role="tablist"] { display: flex; gap: 4px; }
+[role="tab"] {
+  font: inherit; color: var(--text-2); background: none; border: 0; cursor: pointer;
+  padding: 8px 12px; border-bottom: 2px solid transparent;
+}
+[role="tab"][aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+[role="tab"]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+main { padding: 16px 20px 40px; }
+.error {
+  margin: 12px 20px 0; padding: 8px 12px; border-radius: 6px; border: 1px solid var(--critical);
+  background: var(--surface);
+}
+.error[hidden] { display: none; }
+
+/* Run and job states: an icon in the status colour, then the name in normal text. */
+.state { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.state .icon {
+  display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%;
+  font-size: 11px; font-weight: 700; color: #ffffff; background: var(--state-colour);
+}
+.state[data-state="failed"]    { --state-colour: var(--critical); }
+.state[data-state="killed"]    { --state-colour: var(--serious); }
+.state[data-state="stalled"]   { --state-colour: var(--warning); }
+.state[data-state="retrying"]  { --state-colour: var(--warning); }
+.state[data-state="running"]   { --state-colour: var(--accent); }
+.state[data-state="succeeded"] { --state-colour: var(--good); }
+.state[data-state="stalled"] .icon, .state[data-state="retrying"] .icon { color: #0b0b0b; }
+
+/* The runs table. */
+#panel-runs { overflow-x: auto; }
+table.runs {
+  width: 100%; border-collapse: separate; border-spacing: 0;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+}
+table.runs th, table.runs td {
+  padding: 8px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--hairline);
+}
+table.runs td:last-child { white-space: nowrap; }
+table.runs tbody tr:last-child > * { border-bottom: 0; }
+table.runs thead th { font-size: 12px; font-weight: 600; color: var(--text-2); white-space: nowrap; }
+table.runs tbody th { font-weight: 600; white-space: nowrap; }
+table.runs .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sub { font-size: 12px; margin-top: 2px; }
+.reason { max-width: 18em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag {
+  display: inline-block; margin-left: 4px; padding: 0 4px; border: 1px solid var(--border);
+  border-radius: 4px; font-size: 11px; font-weight: 400; color: var(--text-2); vertical-align: 1px;
+}
+.legend { font-size: 12px; margin: 8px 0 0; }
+
+/* Stage strip: plain marks; the stage a run stopped in gets the same round icon as its state. */
+.stages { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; font-size: 13px; }
+.stage { color: var(--text-2); }
+.stage[data-stage="done"] { color: var(--text); }
+.stage[data-stage="active"] { color: var(--accent); }
+.stage[data-stage="failed"], .stage[data-stage="killed"], .stage[data-stage="stalled"] {
+  display: inline-grid; place-items: center; width: 15px; height: 15px; border-radius: 50%;
+  font-size: 9px; font-weight: 700; color: #ffffff;
+}
+.stage[data-stage="failed"] { background: var(--critical); }
+.stage[data-stage="killed"] { background: var(--serious); }
+.stage[data-stage="stalled"] { background: var(--warning); color: #0b0b0b; }
+
+/* MD and re-scoring progress: a thin bar and done/total. */
+.progress { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.bar {
+  display: inline-block; width: 72px; height: 6px; border-radius: 3px; background: var(--hairline);
+  overflow: hidden;
+}
+.bar > span { display: block; height: 100%; border-radius: 3px; background: var(--accent); }
+.count { font-variant-numeric: tabular-nums; }
+
+/* Attempt chips, outlined in their state's colour (the icon inside says which state). */
+.chip {
+  display: inline-block; padding: 1px 6px; border: 1px solid var(--border); border-radius: 10px;
+  font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.chip[data-state="failed"] { border-color: var(--critical); }
+.chip[data-state="killed"] { border-color: var(--serious); }
+.chip[data-state="stalled"], .chip[data-state="retrying"] { border-color: var(--warning); }
+.chip[data-state="succeeded"] { border-color: var(--good); }
+
+/* Rows of the runs table open the ligand detail, so they look clickable. */
+table.runs tbody tr[data-name] { cursor: pointer; }
+table.runs tbody tr[data-name]:hover > * { background: var(--page); }
+table.runs tbody tr[data-name]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+table.runs tbody tr:last-child > :first-child { border-bottom-left-radius: 7px; }
+table.runs tbody tr:last-child > :last-child { border-bottom-right-radius: 7px; }
+
+/* Ligand detail: header, facts line, back button and attempt buttons. */
+.detail-head { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.detail-head h2 { font-size: 18px; font-weight: 600; margin: 0; }
+.detail-head .reason { max-width: 40em; }
+.detail-facts { display: flex; align-items: center; gap: 6px 16px; flex-wrap: wrap; margin-bottom: 16px; }
+button.back, button.chip { font: inherit; color: inherit; cursor: pointer; }
+button.back { padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+button.chip { font-size: 12px; background: none; }
+button.chip[aria-pressed="true"] { background: var(--hairline); font-weight: 600; }
+button.back:focus-visible, button.chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.bad { color: var(--critical); }
+
+/* One card per leg; inside it a table: a row per state (MBAR shorthand), its windows' MD circles with
+   the values of its tick axes under them, and the row's own re-scoring. */
+.leg {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  padding: 12px 16px; margin-bottom: 12px;
+}
+.leg-head { display: flex; align-items: baseline; gap: 4px 20px; flex-wrap: wrap; margin-bottom: 10px; }
+.leg-head h3 { font-size: 15px; font-weight: 600; margin: 0; }
+.leg-head > span { color: var(--text-2); font-size: 13px; font-variant-numeric: tabular-nums; }
+table.states { border-collapse: collapse; width: 100%; }
+table.states thead th {
+  font-size: 11px; font-weight: 400; color: var(--text-2); text-align: left; padding: 0 16px 4px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+table.states tbody th, table.states tbody td { vertical-align: top; padding: 6px 16px 6px 0; }
+table.states tbody tr + tr > * { border-top: 1px solid var(--hairline); }
+table.states tbody th { font-weight: 400; text-align: left; white-space: nowrap; width: 1%; }
+table.states td.rs { width: 240px; padding-right: 0; }
+/* The state name sits on the circles' line and each axis name on its tick line, so they line up. */
+.state-name { display: block; font-size: 12px; line-height: 20px; }
+.axis { font-size: 11px; line-height: 14px; color: var(--text-2); }
+.track {
+  display: grid; grid-template-columns: repeat(var(--n), 16px); grid-template-rows: 20px;
+  grid-auto-rows: 14px; column-gap: 4px; align-items: center; justify-items: center;
+}
+.tick { font-size: 11px; line-height: 14px; color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+/* A window's MD only: grey ring queued, blue ring running, filled done, red ✖ failed (a button that
+   opens its error). "No MD needed" (the endstate's input, or MD already on disk) is ready too: a
+   filled centre inside a thick dashed ring, so it reads apart from done at a glance. */
+:root { --quiet-mark: #949494; }
+@media (prefers-color-scheme: dark) { :root { --quiet-mark: #6b6b6b; } }
+.dot {
+  --ring: var(--quiet-mark);
+  display: inline-grid; place-items: center; box-sizing: border-box; width: 16px; height: 16px;
+  border: 2px solid var(--ring); border-radius: 50%; padding: 0;
+  font-family: inherit; font-size: 9px; font-weight: 700; line-height: 1; color: #ffffff;
+}
+.dot[data-md="running"] { --ring: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
+.dot[data-md="done"] { --ring: var(--text); background: var(--text); }
+.dot[data-md="not_needed"] {
+  border: 0;
+  background:
+    radial-gradient(circle closest-side, var(--text) 0 46%, var(--surface) 50% 64%, transparent 68%),
+    repeating-conic-gradient(var(--text) 0 22.5deg, transparent 0 45deg);
+}
+.dot[data-md="failed"] { --ring: var(--critical); background: var(--critical); }
+button.dot { cursor: pointer; }
+.dot:hover, button.dot:focus-visible { outline: 2px solid var(--text-2); outline-offset: 1px; }
+@keyframes pulse { 50% { opacity: 0.4; } }
+@media (prefers-reduced-motion: reduce) { .dot[data-md="running"] { animation: none; } }
+
+/* The MD key above the legs: the circles themselves, each with what it means. */
+.md-key { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; font-size: 13px; margin: 0 0 12px; }
+.md-key .key { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+
+/* Failed re-scoring opens its error: "✖ N failed" under a row's bar, and a failed matrix cell. */
+.fail-link, .cell-link { padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; }
+.fail-link { color: var(--text); text-decoration: underline dotted var(--critical); text-underline-offset: 3px; }
+.cell-link { display: block; width: 100%; height: 100%; font-weight: 700; color: #ffffff; }
+
+/* Re-scoring matrix: a closed section under each leg's dots. */
+.matrix-box { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--hairline); }
+.matrix-box summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+.matrix-box summary .muted { font-size: 12px; font-weight: 400; }
+.matrix-box summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.matrix-scroll { overflow-x: auto; margin-top: 8px; }
+table.matrix { border-collapse: separate; border-spacing: 2px; font-size: 11px; }
+table.matrix th { font-weight: 400; color: var(--text-2); padding: 0; }
+table.matrix thead th.col { min-width: 14px; font-size: 10px; text-align: center; font-variant-numeric: tabular-nums; }
+/* Rows exactly a cell tall (14px), so every cell is a square: the labels' own line height made them 15.4px. */
+table.matrix tbody th { text-align: left; white-space: nowrap; padding-right: 8px; color: var(--text); line-height: 14px; }
+table.matrix tbody th .num {
+  display: inline-block; min-width: 2ch; text-align: right; color: var(--text-2); font-variant-numeric: tabular-nums;
+}
+/* An empty column where the window type changes, so the column groups line up with the rows' labels.
+   (It was a see-through border on the group's first cell, which squared off that cell's corners.) */
+table.matrix .gap { width: 2px; padding: 0; }
+table.matrix td.waiting { padding-left: 4px; line-height: 14px; color: var(--text-2); font-style: italic; }
+
+/* One cell: blue when re-scored (pale if loaded from an earlier run), a blue outline while running,
+   a grey outline while queued, red with ✖ when failed, a small grey dot when not needed. */
+.cell {
+  box-sizing: content-box; width: 14px; height: 14px; padding: 0; border-radius: 3px;
+  background-clip: padding-box; text-align: center; vertical-align: middle;
+  font-size: 9px; font-weight: 700; line-height: 14px; color: #ffffff;
+}
+span.cell { display: inline-block; vertical-align: -3px; }
+.cell[data-c="done"] { background-color: var(--accent); }
+.cell[data-c="cached"] { background-color: color-mix(in srgb, var(--accent) 45%, var(--surface)); }
+.cell[data-c="running"] { box-shadow: inset 0 0 0 2px var(--accent); animation: pulse 1.6s ease-in-out infinite; }
+.cell[data-c="queued"] { box-shadow: inset 0 0 0 1px var(--quiet-mark); }
+.cell[data-c="failed"] { background-color: var(--critical); }
+.cell[data-c="not_needed"], .cell[data-c="duplicate"] {
+  background-image: radial-gradient(circle, var(--quiet-mark) 1.5px, transparent 2px);
+}
+td.cell:hover { outline: 2px solid var(--text-2); outline-offset: 1px; }
+.matrix-box .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
+.matrix-box .legend .key { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { .cell[data-c="running"] { animation: none; } }
+
+/* What failed: per error, the ✖ icon and its line, then Likely / Check; its failed jobs as boxes; their
+   output in monospace boxes that wrap long lines and scroll past 24 lines, opening at the last line
+   (where a traceback or AMBER puts the error). */
+.failures {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  padding: 12px 16px; margin-bottom: 16px;
+}
+.failures h3 { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
+.failures h3 .muted { font-size: 13px; font-weight: 400; }
+.error-group + .error-group { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--hairline); }
+h4.cause {
+  display: flex; align-items: flex-start; gap: 8px; margin: 0 0 8px;
+  font-size: 14px; font-weight: 600; overflow-wrap: anywhere;
+}
+h4.cause .bad { /* the same round icon as the Failed badge */
+  flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%;
+  font-size: 11px; font-weight: 700; color: #ffffff; background: var(--critical);
+}
+dl.advice { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0 0 10px; font-size: 13px; }
+dl.advice dt { color: var(--text-2); font-weight: 600; }
+dl.advice dd { margin: 0; }
+p.advice { margin: 0 0 10px; font-size: 13px; }
+.failures summary { cursor: pointer; }
+.failures summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.failures code, pre.out { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+details.card {
+  margin: 6px 0; padding: 6px 10px; border: 1px solid var(--hairline); border-radius: 6px; background: var(--page);
+}
+details.card > summary { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+details.card > summary code, details.card > summary .muted { font-weight: 400; color: var(--text-2); }
+.card-facts, .folder { margin: 6px 0; font-size: 12px; }
+.folder code { overflow-wrap: anywhere; }
+.failures details:not(.card) { margin-top: 6px; }
+.failures details:not(.card) > summary { font-size: 12px; font-weight: 600; color: var(--text-2); }
+pre.out {
+  margin: 4px 0 6px; padding: 8px 10px; max-height: 24em; overflow: auto; line-height: 1.35;
+  background: var(--surface); border: 1px solid var(--hairline); border-radius: 4px;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  display: flex; flex-direction: column-reverse; /* starts scrolled to the bottom; text order unchanged */
+}
+.failures > p.muted { margin: 12px 0 0; font-size: 12px; }
+/* "leader log line N": a link-like button, in text colour with an accent underline (accent text is too
+   faint at this size). */
+button.loglink {
+  font: inherit; color: var(--text); background: none; border: 0; padding: 0; cursor: pointer;
+  text-decoration: underline; text-decoration-color: var(--accent); text-underline-offset: 2px;
+}
+button.loglink:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Log viewer: a dialog over the page whose header stays put while the lines scroll; line numbers in a
+   grey gutter, the card's line marked in the accent colour, bookkeeping lines hidden while ticked. */
+#log-viewer {
+  width: min(1100px, calc(100vw - 48px)); max-height: calc(100vh - 48px); padding: 0; overflow: hidden;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+}
+#log-viewer[open] { display: flex; flex-direction: column; }
+#log-viewer::backdrop { background: rgba(0, 0, 0, 0.45); }
+#log-viewer > p { margin: 16px; }
+#log-viewer > button { margin: 0 16px 16px; align-self: flex-start; }
+.log-head {
+  display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap;
+  padding: 10px 16px; border-bottom: 1px solid var(--hairline);
+}
+.log-head h2 { font-size: 15px; font-weight: 600; margin: 0 auto 0 0; }
+.log-head h2 .muted { font-size: 13px; font-weight: 400; }
+.log-head label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); }
+#log-viewer button {
+  font: inherit; font-size: 13px; color: inherit; cursor: pointer;
+  padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface);
+}
+#log-viewer button:focus-visible, #log-viewer input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.log-body {
+  flex: 1 1 auto; min-height: 0; overflow: auto; padding: 6px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45;
+}
+.log-line {
+  display: grid; grid-template-columns: 7ch 1fr; column-gap: 12px; padding-right: 16px;
+  white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4;
+}
+.log-line .ln { text-align: right; color: var(--text-2); user-select: none; font-variant-numeric: tabular-nums; }
+.log-target { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); box-shadow: inset 3px 0 0 var(--accent); }
+.log-body.hide-noise [data-noise] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="title-row">
+    <h1>ISDDM monitor</h1>
+    <span class="batch" id="batch">…</span>
+    <span class="refreshed" id="refreshed" aria-live="polite"></span>
+  </div>
+  <div class="counts" id="counts"></div>
+  <div role="tablist" aria-label="Views">
+    <button role="tab" id="tab-runs" data-tab="runs" aria-controls="panel-runs">Runs</button>
+    <button role="tab" id="tab-toil" data-tab="toil" aria-controls="panel-toil">Toil jobs</button>
+  </div>
+</header>
+<div class="error" id="error" role="alert" hidden></div>
+<main>
+  <section role="tabpanel" id="panel-runs" aria-labelledby="tab-runs"></section>
+  <section role="tabpanel" id="panel-toil" aria-labelledby="tab-toil" hidden></section>
+</main>
+<script>
+"use strict";
+
+// Run states, most urgent first (same order as STATE_ORDER in monitor.py).
+const STATES = {
+  failed: { label: "Failed", icon: "✖" },
+  killed: { label: "Killed", icon: "⊘" },
+  stalled: { label: "Stalled", icon: "!" },
+  retrying: { label: "Retrying", icon: "↻" },
+  running: { label: "Running", icon: "▶" },
+  succeeded: { label: "Succeeded", icon: "✔" },
+};
+const REFRESH_MS = 20000;
+const view = { tab: location.hash === "#toil" ? "toil" : "runs" };
+let busy = false;
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+function stateBadge(state) {
+  const s = STATES[state] || { label: state, icon: "?" };
+  return `<span class="state" data-state="${esc(state)}"><span class="icon" aria-hidden="true">${s.icon}</span>${esc(s.label)}</span>`;
+}
+
+async function getJSON(url) {
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) throw new Error(`${response.status} from ${url}`);
+  return response.json();
+}
+
+function showError(message) {
+  const box = document.getElementById("error");
+  box.hidden = !message;
+  box.textContent = message || "";
+}
+
+function renderHeader(status) {
+  document.getElementById("batch").textContent = status.batch;
+  document.getElementById("batch").title = status.root;
+  const total = status.runs.length;
+  const parts = Object.keys(STATES)
+    .filter((state) => status.counts[state])
+    .map((state) => `<span>${stateBadge(state)} <strong>${status.counts[state]}</strong></span>`);
+  document.getElementById("counts").innerHTML =
+    `<span class="muted">${total} ligand${total === 1 ? "" : "s"}</span>` + parts.join("");
+  document.getElementById("refreshed").textContent =
+    `refreshed ${new Date(status.time * 1000).toLocaleTimeString()} (every ${REFRESH_MS / 1000} s)`;
+}
+
+function fmtNumber(n) {
+  return n == null ? "?" : Number(n).toLocaleString();
+}
+
+function fmtDuration(seconds) {
+  if (seconds == null) return "";
+  const minutes = Math.floor(seconds / 60), hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
+  if (days) return `${days}d ${hours % 24}h`;
+  if (hours) return `${hours}h ${minutes % 60}m`;
+  return `${minutes}m`;
+}
+
+function fmtAgo(epoch, now) {
+  if (epoch == null) return "";
+  const seconds = Math.max(0, now - epoch);
+  return seconds < 60 ? "just now" : `${fmtDuration(seconds)} ago`;
+}
+
+// One mark per stage (STAGES in monitor.py): done, in progress, not started, or where the run stopped.
+const STAGE_MARKS = { done: "■", active: "▣", pending: "□", failed: "✖", killed: "⊘", stalled: "!" };
+const STAGE_WORDS = { done: "done", active: "in progress", pending: "not started", failed: "failed here",
+  killed: "killed here", stalled: "stalled here" };
+
+function stageStrip(stages, names) {
+  const current = stages.findIndex((s) => s !== "done");
+  const summary = current < 0 ? "all stages done" : `${names[current]} ${STAGE_WORDS[stages[current]]}`;
+  const marks = stages.map((s, i) =>
+    `<span class="stage" data-stage="${esc(s)}" title="${esc(names[i])}: ${esc(STAGE_WORDS[s] || s)}">${STAGE_MARKS[s] || "?"}</span>`);
+  // Name the stage the run is on (or stopped at) after the marks, so nobody counts squares against the
+  // legend. The name alone: a "5/7" beside it read like a count of jobs. Screen readers skip it:
+  // role="img" reads the aria-label above, which says the same.
+  const label = current < 0 ? `<span class="muted">all done</span>` : esc(names[current]);
+  return `<span class="stages" role="img" aria-label="${esc(summary)}">${marks.join("")}<span class="stage-label">&nbsp;${label}</span></span>`;
+}
+
+// MD or re-scoring progress: a bar and done/total; "~" marks a total still estimated; old runs
+// (no status events) only have a count from the log.
+function progress(counts) {
+  const done = counts.done || 0;
+  if (counts.total == null) {
+    return `<span class="count">${fmtNumber(done)} done</span> <span class="muted">(log)</span>`;
+  }
+  const pct = counts.total ? Math.min(100, (100 * done) / counts.total) : 0;
+  const extra = [counts.running ? `${counts.running} running` : "", counts.failed ? `${counts.failed} failed` : ""]
+    .filter(Boolean).join(" · ");
+  return `<div class="progress"><span class="bar" aria-hidden="true"><span style="width:${pct.toFixed(1)}%"></span></span>` +
+    `<span class="count">${fmtNumber(done)}/${counts.estimated ? "~" : ""}${fmtNumber(counts.total)}</span></div>` +
+    (extra ? `<div class="sub muted">${extra}</div>` : "");
+}
+
+function attemptChips(attempts) {
+  return attempts.map((a) => {
+    const s = STATES[a.state] || { label: a.state, icon: "?" };
+    return `<span class="chip" data-state="${esc(a.state)}" title="attempt ${a.attempt}: ${esc(s.label)}">${a.attempt} ${s.icon}</span>`;
+  }).join(" ");
+}
+
+// The Runs tab: one row per ligand, most urgent first (the server sorts them).
+function renderRuns(status) {
+  const panel = document.getElementById("panel-runs");
+  if (!status.runs.length) {
+    panel.innerHTML = `<p class="muted">No runs found in ${esc(status.root)}. The monitor looks for ` +
+      `&lt;complex&gt;_job_NNN.txt logs in this folder and one level of subfolders.</p>`;
+    return;
+  }
+  const rows = status.runs.map((run) => `
+    <tr data-name="${esc(run.name)}">
+      <th scope="row">${esc(run.name)}${run.from_log
+        ? ' <span class="tag" title="No status events (the run started before the monitor existed): progress is read from its log.">from log</span>'
+        : ""}</th>
+      <td>${stateBadge(run.state)}${run.reason ? `<div class="sub muted reason" title="${esc(run.reason)}">${esc(run.reason)}</div>` : ""}</td>
+      <td>${stageStrip(run.stages, status.stages)}</td>
+      <td>${progress(run.md)}</td>
+      <td>${progress(run.rescore)}</td>
+      <td class="num">${fmtDuration(run.elapsed)}</td>
+      <td class="num">${fmtAgo(run.last_activity, status.time)}</td>
+      <td>${attemptChips(run.attempts)}</td>
+    </tr>`).join("");
+  panel.innerHTML = `
+    <table class="runs">
+      <thead><tr>
+        <th scope="col">Ligand</th><th scope="col">State</th><th scope="col">Stage</th>
+        <th scope="col">MD windows</th><th scope="col">Re-scoring</th>
+        <th scope="col" class="num">Elapsed</th><th scope="col" class="num">Last activity</th>
+        <th scope="col">Attempts</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    <p class="legend muted">Stage: ${status.stages.map(esc).join(" → ")} &nbsp;·&nbsp; ■ done &nbsp;▣ in progress &nbsp;□ not started</p>`;
+}
+
+// The Toil jobs tab; its tables replace this.
+function renderToil(toil) {
+  document.getElementById("panel-toil").innerHTML =
+    `<p class="muted">Toil message bus loaded for ${toil.runs.filter((r) => r.available).length} ` +
+    `of ${toil.runs.length} run(s). The Toil tables come in a later step.</p>`;
+}
+
+// ---- Ligand detail: clicking a row of the runs table opens it in the Runs tab. ----
+
+// The ligand shown in detail, or null for the table; "#runs/<name>" in the URL keeps it on reload.
+view.run = location.hash.startsWith("#runs/")
+  ? { name: decodeURIComponent(location.hash.slice("#runs/".length)), attempt: null }
+  : null;
+let refreshAgain = false; // a click arrived while a refresh was running
+
+const MD_WORDS = { queued: "queued", running: "running", done: "done", failed: "failed",
+  not_needed: "no MD needed (endstate, or already on disk)" };
+
+function openRun(name) {
+  view.run = { name, attempt: null };
+  refresh();
+}
+
+function closeRun() {
+  view.run = null;
+  history.replaceState(null, "", "#runs");
+  refresh();
+}
+
+// ---- A leg: one row per state (its MBAR shorthand), in cycle order from the endstate. A row has the
+// circles of its windows' MD, the values of its tick axes under them, and its own re-scoring count. ----
+
+// Each failed job's card, by the folder it failed in (its MD window, or its re-scoring cell).
+function failureIndex(run) {
+  const cards = new Map();
+  for (const card of run.failures || []) {
+    const known = card.window && cards.get(card.window);
+    if (card.window && (!known || (!known.line && card.line))) cards.set(card.window, card); // prefer one with a log line
+  }
+  return { cards, logFile: run.log_file || "" };
+}
+
+// What a failed circle or cell opens: the leader log at its error, or (no log line yet) its card.
+function failLink(dir, failAt) {
+  const card = dir && failAt.cards.get(dir);
+  if (!card) return "";
+  return card.line && failAt.logFile ? ` data-log-line="${card.line}"` : ` data-card="${cardKey(card)}"`;
+}
+
+// One window's circle: its MD state only. The tooltip names the exact state; a failed circle with a
+// card is a button that opens the error.
+function windowDot(w, failAt) {
+  const [done, total] = w.rescore;
+  const link = w.md === "failed" ? failLink(w.dir, failAt) : "";
+  const tip = [
+    w.label,
+    `MD ${MD_WORDS[w.md] || w.md}${total ? ` · re-scoring ${done}/${total}` : ""}`,
+    ...(w.values || []),
+    ...(link ? ["Click to open this error"] : []),
+  ].join("\n");
+  const mark = w.md === "failed" ? "✖" : "";
+  return link
+    ? `<button class="dot" data-md="failed"${link} title="${esc(tip)}" aria-label="${esc(tip)}">${mark}</button>`
+    : `<span class="dot" data-md="${esc(w.md)}" role="img" title="${esc(tip)}" aria-label="${esc(tip)}">${mark}</span>`;
+}
+
+// Circles sit DOT_PITCH px apart (CSS .track); a tick digit is about CHAR_W px wide.
+const DOT_PITCH = 20, CHAR_W = 6.5;
+
+// Which windows get their value written under them: both ends, and between them as many as fit
+// without two numbers touching (a 33-window ladder gets about every third). Hover gives every value.
+function tickShown(ticks) {
+  const n = ticks.length;
+  const half = (i) => (ticks[i].length * CHAR_W) / 2 + 3;
+  const apart = (i, j) => (j - i) * DOT_PITCH >= half(i) + half(j);
+  const shown = ticks.map(() => false);
+  if (!n) return shown;
+  shown[0] = true;
+  if (n > 1 && apart(0, n - 1)) shown[n - 1] = true;
+  let prev = 0;
+  for (let i = 1; i < n - 1; i++) {
+    if (apart(prev, i) && (!shown[n - 1] || apart(i, n - 1))) {
+      shown[i] = true;
+      prev = i;
+    }
+  }
+  return shown;
+}
+
+function track(g, failAt) {
+  const widest = g.windows.map((w) => (w.ticks || []).reduce((a, t) => (t.length > a.length ? t : a), ""));
+  const shown = tickShown(widest);
+  const ticks = g.axes.map((_, a) => g.windows.map((w, i) =>
+    `<span class="tick">${shown[i] ? esc((w.ticks || [])[a] ?? "") : ""}</span>`).join("")).join("");
+  return `<div class="track" style="--n:${g.windows.length}">` +
+    `${g.windows.map((w) => windowDot(w, failAt)).join("")}${ticks}</div>`;
+}
+
+// A row's re-scoring: bar and count, then running and failed; "✖ N failed" opens the first failure.
+function rescoreCell(g, failAt) {
+  const r = g.rescore;
+  if (!r.total) return `<span class="muted">—</span>`;
+  const link = r.failed ? failLink(g.fail_dir, failAt) : "";
+  const failed = !r.failed ? ""
+    : `<${link ? "button class=\"fail-link\"" : "span"}${link}><span class="bad" aria-hidden="true">✖</span> ` +
+      `${r.failed} failed</${link ? "button" : "span"}>`;
+  const extra = [r.running ? `${r.running} running` : "", failed].filter(Boolean).join(" · ");
+  return progress({ done: r.done, total: r.total, estimated: r.estimated }) +
+    (extra ? `<div class="sub muted">${extra}</div>` : "");
+}
+
+function legCounts(label, c) {
+  if (!c.total) return label === "MD" ? "no MD (re-scoring only)" : "no re-scoring";
+  const parts = [`${label} ${fmtNumber(c.done || 0)}/${c.estimated ? "~" : ""}${fmtNumber(c.total)}`];
+  if (c.running) parts.push(`${c.running} running`);
+  if (c.failed) parts.push(`<span class="bad" aria-hidden="true">✖</span> ${c.failed} failed`);
+  return parts.join(" · ");
+}
+
+// The circles' key, drawn with the circles themselves.
+const MD_KEY = [["queued", "queued"], ["running", "running"], ["done", "done"],
+  ["not_needed", "no MD needed (endstate input, or MD already on disk)"], ["failed", "failed: click it to open the error"]];
+
+function mdKey() {
+  return `<p class="md-key"><span class="muted">MD:</span>${MD_KEY.map(([state, words]) =>
+    `<span class="key"><span class="dot" data-md="${state}" aria-hidden="true">${state === "failed" ? "✖" : ""}</span>` +
+    `${esc(words)}</span>`).join("")}<span class="muted">Hover a circle for its exact state.</span></p>`;
+}
+
+// ---- Re-scoring matrix: each window's trajectory (a row) re-scored with each window's energy settings (a column). ----
+
+const CELL_WORDS = {
+  done: "re-scored", cached: "loaded from an earlier run", running: "re-scoring now", queued: "queued",
+  failed: "failed", not_needed: "not needed (block MBAR skips it)", duplicate: "already scored in this run",
+  none: "column added after this row was planned",
+};
+const openMatrices = new Set(); // legs whose matrix is open, kept across the 20 s refreshes
+
+function cellMark(c) {
+  return c === "failed" ? "✖" : "";
+}
+
+function renderMatrix(leg, failAt) {
+  const m = leg.matrix;
+  if (!m || !m.rows.length || !leg.rescore.total) return ""; // MD-only legs have no re-scoring
+  const cols = m.columns;
+  const number = new Map(cols.map((c, i) => [c.dir, i + 1]));
+  // An empty column where the window type changes, so the column groups line up with the rows' labels.
+  const gap = cols.map((c, i) => (i > 0 && c.group !== cols[i - 1].group ? `<td class="gap"></td>` : ""));
+  const span = cols.length + gap.filter(Boolean).length;
+  const head = cols.map((c, i) =>
+    `${gap[i]}<th scope="col" class="col" title="${esc(c.label)}">${i + 1}</th>`).join("");
+  const body = m.rows.map((row) => {
+    const label = `<th scope="row"><span class="num">${number.get(row.dir) ?? ""}</span> ${esc(row.label)}</th>`;
+    if (!row.cells) {
+      return `<tr>${label}<td class="waiting" colspan="${span}">waiting for this window's MD</td></tr>`;
+    }
+    const cells = row.cells.map((c, i) => {
+      const link = c === "failed" ? failLink((row.failed || {})[i], failAt) : "";
+      const tip = `trajectory ${row.label} · energy settings ${cols[i].label} · ${CELL_WORDS[c] || c}` +
+        (link ? " · click to open this error" : "");
+      const mark = link ? `<button class="cell-link"${link} aria-label="${esc(tip)}">✖</button>` : cellMark(c);
+      return `${gap[i]}<td class="cell" data-c="${esc(c)}" title="${esc(tip)}">${mark}</td>`;
+    }).join("");
+    return `<tr>${label}${cells}</tr>`;
+  }).join("");
+  const key = ["done", "cached", "running", "queued", "failed", "not_needed"].map((c) =>
+    `<span class="key"><span class="cell" data-c="${c}">${cellMark(c)}</span> ${CELL_WORDS[c]}</span>`).join("");
+  return `<details class="matrix-box" data-leg="${esc(leg.leg)}"${openMatrices.has(leg.leg) ? " open" : ""}>
+      <summary>Re-scoring matrix <span class="muted">· row: a window's trajectory · column: the window
+        whose energy settings re-score it (numbers match the row labels)</span></summary>
+      <div class="matrix-scroll"><table class="matrix" aria-label="Re-scoring matrix, ${esc(leg.name)}">
+        <thead><tr><th></th>${head}</tr></thead><tbody>${body}</tbody></table></div>
+      <p class="legend muted">${key}</p>
+    </details>`;
+}
+
+// Remember which matrices are open; "toggle" does not bubble, so listen in the capture phase.
+document.getElementById("panel-runs").addEventListener("toggle", (event) => {
+  const box = event.target;
+  if (!box.matches || !box.matches("details[data-leg]")) return;
+  if (box.open) openMatrices.add(box.dataset.leg);
+  else openMatrices.delete(box.dataset.leg);
+}, true);
+
+// A failed circle or cell whose card has no log line yet opens that card, and the boxes it sits in.
+document.getElementById("panel-runs").addEventListener("click", (event) => {
+  const link = event.target.closest("[data-card]");
+  const card = link && document.querySelector(`#panel-runs details.card[data-key="${link.dataset.card}"]`);
+  if (!card) return;
+  for (let el = card; el; el = el.parentElement.closest("details")) el.open = true;
+  card.scrollIntoView({ block: "center" });
+});
+
+function renderLeg(leg, failAt) {
+  const rows = leg.groups.map((g) => `
+        <tr>
+          <th scope="row"><code class="state-name">${esc(g.group)}</code>${(g.axes || []).map((a) =>
+            `<div class="axis">${esc(a)}</div>`).join("")}</th>
+          <td>${track(g, failAt)}</td>
+          <td class="rs">${rescoreCell(g, failAt)}</td>
+        </tr>`).join("");
+  const table = rows
+    ? `<table class="states" aria-label="${esc(leg.name)} windows"><thead><tr><th scope="col">state</th>` +
+      `<th scope="col">MD</th><th scope="col">re-scoring</th></tr></thead><tbody>${rows}</tbody></table>`
+    : '<p class="muted">no trajectory windows</p>';
+  return `<section class="leg">
+      <div class="leg-head"><h3>${esc(leg.name)}</h3>
+        <span>${legCounts("MD", leg.md)}</span><span>${legCounts("re-scoring", leg.rescore)}</span></div>
+      ${table}
+      ${renderMatrix(leg, failAt)}
+    </section>`;
+}
+
+function renderDetail(run) {
+  history.replaceState(null, "", `#runs/${encodeURIComponent(run.name)}`);
+  const facts = [
+    run.elapsed != null ? `elapsed ${fmtDuration(run.elapsed)}` : "",
+    run.last_activity != null ? `last activity ${fmtAgo(run.last_activity, Date.now() / 1000)}` : "",
+    run.run.slurm_job_id ? `Slurm ${esc(run.run.slurm_job_id)}` : "",
+    run.run.host ? `on ${esc(run.run.host)}` : "",
+  ].filter(Boolean).join(" · ");
+  const attempts = run.attempts.map((a) => {
+    const s = STATES[a.state] || { label: a.state, icon: "?" };
+    return `<button class="chip" data-attempt="${a.attempt}" data-state="${esc(a.state)}" ` +
+      `aria-pressed="${a.attempt === run.attempt}" title="attempt ${a.attempt}: ${esc(s.label)}">${a.attempt} ${s.icon}</button>`;
+  }).join(" ");
+  const other = Object.entries(run.other_jobs || {}).map(([phase, counts]) =>
+    `${esc(phase)}: ${Object.entries(counts).map(([state, n]) => `${n} ${esc(state)}`).join(", ")}`).join(" · ");
+  const failAt = failureIndex(run);
+  const body = run.from_log
+    ? `<p class="muted">This run has no status events (it started before the monitor existed), so there ` +
+      `is no per-window detail. From its log: ${fmtNumber(run.md.done)} MD jobs and ` +
+      `${fmtNumber(run.rescore.done)} re-scoring jobs finished.</p>`
+    : mdKey() + run.legs.map((leg) => renderLeg(leg, failAt)).join("");
+  document.getElementById("panel-runs").innerHTML = `
+    <div class="detail-head">
+      <button class="back" data-back>← All runs</button>
+      <h2>${esc(run.name)}</h2>
+      ${stateBadge(run.state)}
+      ${run.reason ? `<span class="muted reason" title="${esc(run.reason)}">${esc(run.reason)}</span>` : ""}
+    </div>
+    <div class="detail-facts">
+      <span>${stageStrip(run.stages, run.stages_names)}</span>
+      <span class="muted">${facts}</span>
+      <span>attempts ${attempts}</span>
+    </div>
+    ${renderFailures(run)}
+    ${other ? `<p class="muted">Jobs outside the window plan (endstate, setup): ${other}</p>` : ""}
+    ${body}`;
+}
+
+// ---- Failure cards: one per failed job and error, grouped by error (the same advice is the same error). ----
+
+const openBoxes = new Map(); // data-key -> open, for boxes the user opened or closed; kept across refreshes
+let shownCards = new Map(); // data-key -> card of the attempt on screen, to fill a card when it is opened
+let shownLogFile = "";
+
+// A short stable id for a card, from what makes it one card on the server.
+function cardKey(card) {
+  const text = `${card.kind}|${card.window || ""}|${card.cause}`;
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+  return `f${h.toString(36)}`;
+}
+
+function box(key, summary, body, openByDefault = false) {
+  const open = openBoxes.has(key) ? openBoxes.get(key) : openByDefault;
+  return `<details data-key="${esc(key)}"${open ? " open" : ""}><summary>${summary}</summary>${body}</details>`;
+}
+
+// A window's folder below the run's own folder (where the leader log is), else in full.
+function relFolder(dir, logFile) {
+  const top = logFile ? logFile.slice(0, logFile.lastIndexOf("/") + 1) : "";
+  return top && dir.startsWith(top) ? dir.slice(top.length) : dir;
+}
+
+function countNames(names) {
+  const counts = new Map();
+  for (const n of names) counts.set(n, (counts.get(n) || 0) + 1);
+  return [...counts].map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(", ");
+}
+
+function adviceBlock(a) {
+  if (!a) return `<p class="advice muted">No suggestion for this error yet; its full text is below.</p>`;
+  return `<dl class="advice"><dt>Likely</dt><dd>${esc(a.likely)}</dd><dt>Check</dt><dd>${esc(a.check)}</dd></dl>`;
+}
+
+// Everything known about one failed job: facts, folder, and its output (AMBER's split by file).
+function cardBody(card, logFile) {
+  const k = card.key;
+  const pre = (text) => `<pre class="out">${esc(text)}</pre>`;
+  const facts = [
+    card.returncode != null ? `exit code ${esc(card.returncode)}` : "",
+    card.host ? `on ${esc(card.host)}` : "",
+    card.time ? esc(new Date(card.time * 1000).toLocaleString()) : "",
+    card.failures > 1 ? `failed ${card.failures} times (Toil retried it)` : "",
+    card.job && card.job !== card.kind ? `Toil job <code>${esc(card.job)}</code>` : "",
+    card.line && logFile
+      ? `<button class="loglink" data-log-line="${card.line}">leader log line ${card.line}</button>` : "",
+  ].filter(Boolean).join(" · ");
+  const folder = card.window
+    ? `<p class="folder">folder <code title="${esc(card.window)}">${esc(relFolder(card.window, logFile))}</code></p>` : "";
+  const s = card.sections;
+  let output;
+  if (s) { // AMBER: the mdout tails say the most, so they start open; stderr/stdout open only if there is no mdout
+    output = [
+      card.command ? box(`${k}:command`, "Command", pre(card.command)) : "",
+      ...s.mdout.map((f) => box(`${k}:mdout:${f.name}`, `${esc(f.name)} <span class="muted">· last lines</span>`, pre(f.text), true)),
+      s.note ? `<p class="muted">${esc(s.note)}</p>` : "",
+      s.stderr ? box(`${k}:stderr`, "stderr", pre(s.stderr), !s.mdout.length) : "",
+      s.stdout ? box(`${k}:stdout`, "stdout", pre(s.stdout), !s.mdout.length && !s.stderr) : "",
+    ].join("");
+  } else { // a Python traceback, a Toil leader error, or a worker that left no log
+    output = card.detail ? box(`${k}:detail`, "Error text", pre(card.detail), true) : "";
+  }
+  return `<p class="card-facts muted">${facts}</p>${folder}${output}`;
+}
+
+// ---- Log viewer: the leader log around a card's line, in a dialog added to the page body, outside the
+// panel the 20 s refresh rebuilds. Esc or Close shuts it. ----
+
+const LOG_CONTEXT = 60; // lines on each side at first; "More lines" doubles it, up to the server's 2000
+const logView = { file: "", line: 0, context: LOG_CONTEXT, hideNoise: true };
+
+function logDialog() {
+  let dialog = document.getElementById("log-viewer");
+  if (dialog) return dialog;
+  dialog = document.createElement("dialog");
+  dialog.id = "log-viewer";
+  dialog.setAttribute("aria-labelledby", "log-title");
+  dialog.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-log]");
+    if (button && button.dataset.log === "close") dialog.close();
+    if (button && button.dataset.log === "more") {
+      logView.context = Math.min(2000, logView.context * 2);
+      loadLog();
+    }
+  });
+  dialog.addEventListener("change", (event) => {
+    if (!event.target.matches("input[data-log='noise']")) return;
+    logView.hideNoise = event.target.checked;
+    dialog.querySelector(".log-body").classList.toggle("hide-noise", logView.hideNoise);
+  });
+  document.body.appendChild(dialog);
+  return dialog;
+}
+
+async function openLog(file, line) {
+  Object.assign(logView, { file, line, context: LOG_CONTEXT });
+  const dialog = logDialog();
+  dialog.innerHTML = `<p class="muted">Reading the log…</p>`;
+  if (!dialog.open) dialog.showModal();
+  await loadLog();
+}
+
+async function loadLog() {
+  const dialog = logDialog();
+  const { file, line, context } = logView;
+  let data;
+  try {
+    data = await getJSON(`/api/log?file=${encodeURIComponent(file)}&line=${line}&context=${context}`);
+  } catch (err) {
+    dialog.innerHTML = `<p>Can't read the log (${esc(err.message)}).</p><button data-log="close">Close</button>`;
+    return;
+  }
+  const last = data.lines.length ? data.lines[data.lines.length - 1][0] : data.line;
+  const noise = data.lines.filter(([n, , isNoise]) => isNoise && n !== data.line).length;
+  const rows = data.lines.map(([n, text, isNoise]) => {
+    const target = n === data.line; // never hidden
+    return `<div class="log-line${target ? " log-target" : ""}"${isNoise && !target ? " data-noise" : ""}>` +
+      `<span class="ln">${n}</span>${esc(text)}</div>`;
+  }).join("");
+  const more = context < 2000 && (data.first > 1 || last >= data.line + context)
+    ? `<button data-log="more">More lines</button>` : "";
+  dialog.innerHTML = `
+    <div class="log-head">
+      <h2 id="log-title">Leader log <span class="muted" title="${esc(data.file)}">· ${esc(data.file.split("/").pop())}
+        · lines ${data.first}–${last}</span></h2>
+      <label><input type="checkbox" data-log="noise"${logView.hideNoise ? " checked" : ""}> hide ${noise} blank
+        and bookkeeping line${noise === 1 ? "" : "s"}</label>
+      ${more}
+      <button data-log="close">Close</button>
+    </div>
+    <div class="log-body${logView.hideNoise ? " hide-noise" : ""}">${rows}</div>`;
+  const target = dialog.querySelector(".log-target");
+  if (target) target.scrollIntoView({ block: "center" });
+}
+
+// "leader log line N" on a card opens the viewer at that line.
+document.getElementById("panel-runs").addEventListener("click", (event) => {
+  const link = event.target.closest("button[data-log-line]");
+  if (link) openLog(shownLogFile, Number(link.dataset.logLine));
+});
+
+// ---- Failure cards, continued. ----
+
+// The part of one message that differs from another, widened to whole path parts: for 90 copies of one
+// "No such file" error, each card's window folder.
+function causeDiff(cause, other) {
+  if (!other || cause === other) return "";
+  let a = 0, b = 0;
+  while (a < cause.length && a < other.length && cause[a] === other[a]) a++;
+  while (b < cause.length - a && b < other.length - a && cause.at(-1 - b) === other.at(-1 - b)) b++;
+  const stop = /[/\s'"]/;
+  let start = a, end = cause.length - b;
+  while (start > 0 && !stop.test(cause[start - 1])) start--;
+  while (end < cause.length && !stop.test(cause[end])) end++;
+  const part = cause.slice(start, end);
+  return part.length > 100 ? `${part.slice(0, 99)}…` : part;
+}
+
+// A card is a box named by where it failed; its body is built only when open (a run can have 90 cards).
+// Without a window label, "other" (another card's message) gives the part that tells this one apart.
+function cardBox(card, logFile, openByDefault, other) {
+  const open = openBoxes.has(card.key) ? openBoxes.get(card.key) : openByDefault;
+  const hint = card.where ? "" : causeDiff(card.cause, other);
+  const tries = card.failures > 1 ? ` <span class="muted">· failed ${card.failures}×</span>` : "";
+  return `<details class="card" data-key="${card.key}" data-lazy${open ? " open" : ""}>` +
+    `<summary>${esc(card.where || card.kind)}${hint ? ` <code>${esc(hint)}</code>` : ""}${tries}</summary>` +
+    `${open ? cardBody(card, logFile) : ""}</details>`;
+}
+
+function renderFailures(run) {
+  const cards = run.failures || [];
+  if (!cards.length) return "";
+  shownCards = new Map();
+  shownLogFile = run.log_file || "";
+  const groups = new Map();
+  for (const card of cards) {
+    card.key = cardKey(card);
+    shownCards.set(card.key, card);
+    const error = card.advice ? card.advice.likely : card.cause;
+    if (!groups.has(error)) groups.set(error, []);
+    groups.get(error).push(card);
+  }
+  const html = [...groups.values()].map(([first, ...rest]) => {
+    const more = rest.length
+      ? box(`more:${first.key}`, `Same error in ${rest.length} more job${rest.length > 1 ? "s" : ""}`,
+        rest.map((c) => cardBox(c, shownLogFile, false, first.cause)).join(""))
+      : "";
+    return `<section class="error-group">
+        <h4 class="cause"><span class="bad" aria-hidden="true">✖</span> ${esc(first.cause)}</h4>
+        ${adviceBlock(first.advice)}
+        ${cardBox(first, shownLogFile, true, rest.length ? rest[0].cause : null)}${more}
+      </section>`;
+  }).join("");
+  const downstream = (run.downstream || []).length
+    ? `<p class="muted">Toil also lists ${run.downstream.length} job(s) as failed that only waited on a failed job: ` +
+      `${esc(countNames(run.downstream))}.</p>` : "";
+  const jobs = cards.length === 1 ? "1 job" : `${cards.length} jobs`;
+  const errors = groups.size === 1 ? "1 error" : `${groups.size} errors`;
+  return `<section class="failures"><h3>What failed <span class="muted">· ${errors} in ${jobs}</span></h3>` +
+    `${html}${downstream}</section>`;
+}
+
+// Remember open/closed boxes, and fill a card the first time it opens ("toggle" does not bubble).
+document.getElementById("panel-runs").addEventListener("toggle", (event) => {
+  const el = event.target;
+  if (!el.matches || !el.matches("details[data-key]")) return;
+  openBoxes.set(el.dataset.key, el.open);
+  if (el.open && el.hasAttribute("data-lazy") && el.children.length === 1) { // only its summary so far
+    const card = shownCards.get(el.dataset.key);
+    if (card) el.insertAdjacentHTML("beforeend", cardBody(card, shownLogFile));
+  }
+}, true);
+
+// Table rows open the detail with a click, or Enter / Space when focused.
+function makeRowsClickable() {
+  for (const row of document.querySelectorAll("#panel-runs tr[data-name]")) row.tabIndex = 0;
+}
+
+const runsPanel = document.getElementById("panel-runs");
+runsPanel.addEventListener("click", (event) => {
+  if (event.target.closest("[data-back]")) return closeRun();
+  const chip = event.target.closest("button[data-attempt]");
+  if (chip && view.run) {
+    view.run.attempt = Number(chip.dataset.attempt);
+    return refresh();
+  }
+  const row = event.target.closest("tr[data-name]");
+  if (row) openRun(row.dataset.name);
+});
+runsPanel.addEventListener("keydown", (event) => {
+  if ((event.key === "Enter" || event.key === " ") && event.target.matches("tr[data-name]")) {
+    event.preventDefault();
+    openRun(event.target.dataset.name);
+  }
+});
+// Clicking the Runs tab while it shows a ligand goes back to the table.
+document.getElementById("tab-runs").addEventListener("click", () => {
+  if (view.tab === "runs" && view.run) closeRun();
+});
+
+async function refresh() {
+  if (busy) { refreshAgain = true; return; } // run once more when the current refresh ends
+  busy = true;
+  try {
+    const status = await getJSON("/api/status");
+    renderHeader(status);
+    if (view.tab === "toil") {
+      renderToil(await getJSON("/api/toil"));
+    } else if (view.run) {
+      const query = `name=${encodeURIComponent(view.run.name)}` + (view.run.attempt ? `&attempt=${view.run.attempt}` : "");
+      const response = await fetch(`/api/run?${query}`, { cache: "no-store" });
+      if (response.status === 404) { // e.g. a stale link: back to the table
+        view.run = null;
+        history.replaceState(null, "", "#runs");
+        renderRuns(status);
+        makeRowsClickable();
+      } else if (!response.ok) {
+        throw new Error(`${response.status} from /api/run`);
+      } else {
+        renderDetail(await response.json());
+      }
+    } else {
+      renderRuns(status);
+      makeRowsClickable();
+    }
+    showError(null);
+  } catch (err) {
+    showError(`Can't reach the monitor (${err.message}). Is the ssh tunnel still open?`);
+  } finally {
+    busy = false;
+    if (refreshAgain) {
+      refreshAgain = false;
+      refresh();
+    }
+  }
+}
+
+function selectTab(tab) {
+  view.tab = tab;
+  for (const button of document.querySelectorAll('[role="tab"]')) {
+    const selected = button.dataset.tab === tab;
+    button.setAttribute("aria-selected", String(selected));
+    document.getElementById(button.getAttribute("aria-controls")).hidden = !selected;
+  }
+  history.replaceState(null, "", `#${tab}`); // a reload keeps the tab
+  refresh();
+}
+
+for (const button of document.querySelectorAll('[role="tab"]')) {
+  button.addEventListener("click", () => selectTab(button.dataset.tab));
+}
+selectTab(view.tab);
+setInterval(() => { if (!document.hidden) refresh(); }, REFRESH_MS);
+</script>
+</body>
+</html>

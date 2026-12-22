@@ -31,7 +31,7 @@ from implicit_solvent_ddm.restraints import (
 from implicit_solvent_ddm.alchemical import alter_topology, split_complex_system
 from implicit_solvent_ddm.setup_simulations import SimulationSetup
 from implicit_solvent_ddm.runner import IntermidateRunner
-from implicit_solvent_ddm import als_refine
+from implicit_solvent_ddm import als_refine, status
 from implicit_solvent_ddm.adaptive_restraints import (
     run_exponential_averaging,
     run_compute_mbar,
@@ -628,6 +628,29 @@ def _needs_md(sim, is_flat_bottom, config: Config) -> bool:
     return True
 
 
+# Window parameters copied into the monitor's plan event; the rest of directory_args is paths.
+_PLAN_KEYS = (
+    "state_label", "conformational_restraint", "orientational_restraints", "charge", "extdiel",
+    "igb_value",
+)
+
+
+def _plan_entry(sim, needs_md):
+    """One window of the monitor's ``plan`` event.
+
+    Parameters
+    ----------
+    sim : Simulation
+        The window.
+    needs_md : bool or None
+        Whether MD runs before re-scoring; None for a Hamiltonian column with no trajectory row
+        (``no_flat_bottom``).
+    """
+    entry = {key: sim.directory_args[key] for key in _PLAN_KEYS if key in sim.directory_args}
+    entry.update(output_dir=sim.output_dir, needs_md=needs_md)
+    return entry
+
+
 def _post_row_runner(config: Config, spec_list, distruct, restrict, traj_map):
     """One per-window post-analysis runner: a ``post_only`` pass over the full Hamiltonian
     ``spec_list``, restricted (``restrict_completed``) to a single completed window and fed that
@@ -683,28 +706,34 @@ def run_intermediate_and_post(
         # Hamiltonian COLUMN list built ONCE per system (ALL windows, incl. no_flat_bottom), as
         # lightweight specs -- shared read-only by every per-window row runner in this leg.
         spec_list = [HamiltonianSpec.from_simulation(s) for s in setup.simulations]
+        # Leg name for the monitor; flat_bottom_setup's system_type is "complex".
+        leg = "flat_bottom" if is_flat_bottom else setup.system_type
         # C2: per-system scope. A global set would false-positive because flat_bottom_setup is a
         # second system_type="complex" setup that shares complex's endstate output_dir.
         seen = set()
         system_rows = []
+        windows = []  # this leg's windows in spec_list order, for the monitor's plan event
         for sim in setup.simulations:
             # no_flat_bottom stays a Hamiltonian COLUMN (kept in spec_list) but is never a completed
             # trajectory-ROW -- matches the legacy run() outer-loop skip.
             if sim.directory_args.get("state_label") == "no_flat_bottom":
+                windows.append(_plan_entry(sim, needs_md=None))
                 continue
             assert (
                 sim.output_dir not in seen
             ), f"duplicate MD-window output_dir within system: {sim.output_dir}"
             seen.add(sim.output_dir)
             sim.export_network = export
+            needs_md = _needs_md(sim, is_flat_bottom, config)
+            windows.append(_plan_entry(sim, needs_md))
 
             if config.workflow.md_only:
                 # Phases 5+6 are fused, so not creating the post row is the only way to run MD alone.
-                if _needs_md(sim, is_flat_bottom, config):
+                if needs_md:
                     job.addChild(sim)
                 continue
 
-            if _needs_md(sim, is_flat_bottom, config):
+            if needs_md:
                 md = job.addChild(sim)  # MD window enters the FIFO queue in system order
                 post_runner = _post_row_runner(
                     config,
@@ -721,8 +750,16 @@ def run_intermediate_and_post(
                     config, spec_list, distruct, restrict={sim.output_dir}, traj_map={}
                 )
                 job.addChild(post_runner)
+            post_runner.monitor_leg = leg  # read by only_post_analysis for the post_row event
             system_rows.append(post_runner.rv())
         rows_by_system.append(system_rows)
+        # Child jobs start only after this job returns, so the plan is on disk before any of them.
+        status.emit(
+            "plan",
+            leg=leg,
+            md_only=config.workflow.md_only,
+            windows=windows,
+        )
 
     # Return the 4 per-system lists of per-window post-row runner promises. The aggregator is wired
     # as a FOLLOW-ON of this dispatcher (in ddm_workflow), not inside it: a follow-on waits for this
@@ -1077,6 +1114,7 @@ def als_round(job, round_index: int, config: Config, endstate):
         f"lj {config.intermediate_args.lj_scale_windows}, "
         f"screening {config.intermediate_args.screening_windows}"
     )
+    status.emit("phase", message=f"Adaptive lambda round {round_index}", round=round_index)
     decomposition = job.addChildJobFn(decompose_system_and_generate_restraints, endstate, config)
     phase4, _, phase7 = chain_phases_4_to_7(decomposition, endstate, config, config, audit=True)
     return {"config": phase4.rv(0), "phase7": phase7.rv()}
@@ -1274,4 +1312,5 @@ def initilized_jobs(job, message: str):
     None
     """
     job.fileStore.logToMaster(message)
+    status.emit("phase", message=message)
     return
