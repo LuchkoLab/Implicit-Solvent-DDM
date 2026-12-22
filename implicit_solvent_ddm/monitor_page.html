@@ -29,22 +29,22 @@
   --on-colour: #eff1f5; /* base */
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --page: #181825;      /* Mocha mantle */
-    --surface: #1e1e2e;   /* base */
-    --text: #cdd6f4;      /* text */
-    --text-2: #a6adc8;    /* subtext0 */
-    --hairline: #313244;  /* surface0 */
-    --border: #45475a;    /* surface1 */
-    --accent: #89b4fa;    /* blue */
-    --good: #a6e3a1;      /* green */
-    --warning: #f9e2af;   /* yellow */
-    --serious: #fab387;   /* peach */
-    --critical: #f38ba8;  /* red */
-    --on-colour: #1e1e2e; /* base */
-  }
+/* Mocha: <html data-theme="mocha">, set by the theme script at the end of <head> from the OS setting
+   or the header's theme button. */
+:root[data-theme="mocha"] {
+  color-scheme: dark;
+  --page: #181825;      /* Mocha mantle */
+  --surface: #1e1e2e;   /* base */
+  --text: #cdd6f4;      /* text */
+  --text-2: #a6adc8;    /* subtext0 */
+  --hairline: #313244;  /* surface0 */
+  --border: #45475a;    /* surface1 */
+  --accent: #89b4fa;    /* blue */
+  --good: #a6e3a1;      /* green */
+  --warning: #f9e2af;   /* yellow */
+  --serious: #fab387;   /* peach */
+  --critical: #f38ba8;  /* red */
+  --on-colour: #1e1e2e; /* base */
 }
 body { margin: 0; background: var(--page); color: var(--text); font-size: 14px; line-height: 1.4; }
 header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 20px 0; }
@@ -53,6 +53,11 @@ h1 { font-size: 16px; font-weight: 600; margin: 0; }
 .batch { font-weight: 600; }
 .muted { color: var(--text-2); }
 .refreshed { margin-left: auto; color: var(--text-2); font-size: 12px; }
+#theme {
+  font: inherit; font-size: 12px; color: var(--text-2); background: none; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 6px; padding: 2px 8px;
+}
+#theme:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .counts { display: flex; gap: 16px; flex-wrap: wrap; margin: 8px 0 10px; }
 [role="tablist"] { display: flex; gap: 4px; }
 [role="tab"] {
@@ -186,7 +191,7 @@ table.states td.rs { width: 240px; padding-right: 0; }
    opens its error). "No MD needed" (the endstate's input, or MD already on disk) is ready too: a
    filled centre inside a thick dashed ring, so it reads apart from done at a glance. */
 :root { --quiet-mark: #949494; }
-@media (prefers-color-scheme: dark) { :root { --quiet-mark: #6b6b6b; } }
+:root[data-theme="mocha"] { --quiet-mark: #6b6b6b; }
 .dot {
   --ring: var(--quiet-mark);
   display: inline-grid; place-items: center; box-sizing: border-box; width: 16px; height: 16px;
@@ -264,7 +269,7 @@ td.cell:hover { outline: 2px solid var(--text-2); outline-offset: 1px; }
 /* Heat colours, 0 to 1, mixed in oklab: light = Latte blue on the base; dark = Mocha mauve's hue, darkened
    so low overlap stands off the base (and apart from blank cells), to Mocha peach. */
 :root { --heat-lo: var(--surface); --heat-hi: var(--accent); }
-@media (prefers-color-scheme: dark) { :root { --heat-lo: #663e8e; --heat-hi: #fab387; } }
+:root[data-theme="mocha"] { --heat-lo: #663e8e; --heat-hi: #fab387; }
 .hcell {
   box-sizing: border-box; width: 14px; height: 14px; padding: 0; border-radius: 2px;
   font-size: 9px; font-weight: 700; line-height: 14px; text-align: center; color: var(--text);
@@ -366,6 +371,45 @@ button.loglink:focus-visible { outline: 2px solid var(--accent); outline-offset:
 .log-target { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); box-shadow: inset 3px 0 0 var(--accent); }
 .log-body.hide-noise [data-noise] { display: none; }
 </style>
+<script>
+// Theme: Catppuccin Latte or Mocha, as data-theme on <html> (the CSS above reads it). "auto", the
+// default, follows the OS light/dark setting and changes with it; the header's theme button cycles
+// auto → Latte → Mocha, and the choice is kept in this browser (localStorage). In <head>, so the page
+// is drawn in the right flavour from the start.
+(() => {
+  "use strict";
+  const KEY = "isddm-monitor-theme";
+  const NEXT = { auto: "latte", latte: "mocha", mocha: "auto" };
+  const NAME = { auto: "◐ Auto", latte: "☀ Latte", mocha: "☾ Mocha" };
+  const dark = matchMedia("(prefers-color-scheme: dark)");
+  let choice = "auto";
+  try {
+    const saved = localStorage.getItem(KEY);
+    if (saved in NAME) choice = saved;
+  } catch (err) { /* storage blocked: stay on auto */ }
+  function apply() {
+    const mocha = choice === "mocha" || (choice === "auto" && dark.matches);
+    document.documentElement.dataset.theme = mocha ? "mocha" : "latte";
+    const button = document.getElementById("theme");
+    if (button) {
+      button.textContent = NAME[choice];
+      button.title = choice === "auto"
+        ? `Theme: follows your system (${mocha ? "Mocha" : "Latte"} now). Click to change.`
+        : `Theme: ${choice === "mocha" ? "Mocha" : "Latte"}. Click to change.`;
+      button.setAttribute("aria-label", button.title);
+    }
+  }
+  dark.addEventListener("change", apply);
+  document.addEventListener("click", (event) => {
+    if (!(event.target instanceof Element) || !event.target.closest("#theme")) return;
+    choice = NEXT[choice];
+    try { localStorage.setItem(KEY, choice); } catch (err) { /* this page view only */ }
+    apply();
+  });
+  document.addEventListener("DOMContentLoaded", apply);
+  apply();
+})();
+</script>
 </head>
 <body>
 <header>
@@ -373,6 +417,7 @@ button.loglink:focus-visible { outline: 2px solid var(--accent); outline-offset:
     <h1>ISDDM monitor</h1>
     <span class="batch" id="batch">…</span>
     <span class="refreshed" id="refreshed" aria-live="polite"></span>
+    <button type="button" id="theme">◐ Auto</button>
   </div>
   <div class="counts" id="counts"></div>
   <div role="tablist" aria-label="Views">
