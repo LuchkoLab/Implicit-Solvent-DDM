@@ -864,18 +864,20 @@ def compute_free_energy_and_consolidate(job, post_complex_analysis, post_recepto
             accelerators=config.system_settings.mbar_accelerators,  # 0 = CPU (pymbar); keeps the analysis tail GPU-free so GPUs release during post-processing. Set system_settings.mbar_accelerators=1 when MBAR is JAX/GPU-accelerated.
         )
         
-        # Post-production ALS reads each leg's adjacent two-state overlaps; one job per leg, after
-        # its MBAR, re-subsamples the leg's energy matrix and solves the pairs.
-        pairs = None
-        if config.workflow.adaptive_lambda:
-            pairs = {
-                leg: mbar_job.addFollowOnJobFn(leg_pair_overlaps, mbar_job.rv(), leg).rv()
-                for leg, mbar_job in (
-                    ("complex", complex_mbar_job),
-                    ("ligand", ligand_mbar_job),
-                    ("receptor", receptor_mbar_job),
-                )
-            }
+        # Each leg's adjacent two-state overlaps: one job per leg, after its MBAR, re-subsamples the
+        # leg's energy matrix, solves the pairs and writes the job monitor's overlap event. Every run
+        # computes them for the monitor; post-production ALS also reads them, so only under ALS does
+        # a failure there stop the run.
+        als = config.workflow.adaptive_lambda
+        pair_jobs = {
+            leg: mbar_job.addFollowOnJobFn(leg_pair_overlaps, mbar_job.rv(), leg, required=als)
+            for leg, mbar_job in (
+                ("complex", complex_mbar_job),
+                ("ligand", ligand_mbar_job),
+                ("receptor", receptor_mbar_job),
+            )
+        }
+        pairs = {leg: pair_job.rv() for leg, pair_job in pair_jobs.items()} if als else None
 
         # Consolidate output data if enabled
         consolidation_job = None
@@ -1072,26 +1074,118 @@ def audit_existing_windows(job, *setups):
         )
 
 
-def leg_pair_overlaps(job, mbar_run, leg: str) -> pd.DataFrame:
+def _key_list(state):
+    """An MBAR state key as a list of strings, exactly as the energy matrix spells it."""
+    return [str(v) for v in state] if isinstance(state, (tuple, list)) else [str(state)]
+
+
+def _overlap_matrix(mbar_run) -> dict:
+    """One leg's MBAR overlap matrix for the job monitor, from a dense or a banded solve.
+
+    A dense solve gives one N x N matrix. A banded solve (``post_analysis_block_size``) is a chain
+    of small MBARs (``block_mbar.ChainedMBAR``); only cells inside a block were evaluated, so every
+    other cell is sent as None (blank on the page), not as the 0 ``compute_overlap`` puts there,
+    which would read as no overlap. The blocks come from the solve itself, so blocks that adaptive
+    lambda made uneven are drawn as they were solved.
+
+    Returns
+    -------
+    dict
+        ``states`` (the N keys, in matrix order), ``blocks`` (each block's state indices; None for a
+        dense solve) and ``matrix`` (N rows of N values rounded to 4 places, None where not evaluated).
+    """
+    mbar = mbar_run[0][-1]
+    states = [_key_list(state) for state in mbar_run[1].columns]
+    matrix = np.asarray(mbar.compute_overlap()["matrix"], dtype=float)
+    if matrix.shape != (len(states), len(states)):
+        raise ValueError(f"overlap matrix {matrix.shape} does not match {len(states)} states")
+    blocks = getattr(mbar, "blocks", None)
+    evaluated = np.ones(matrix.shape, dtype=bool)
+    if blocks is not None:
+        blocks = [[int(i) for i in block] for block in blocks]
+        evaluated[:] = False
+        for block in blocks:
+            evaluated[np.ix_(block, block)] = True
+    cells = [
+        [round(float(v), 4) if ok and np.isfinite(v) else None for v, ok in zip(row, keep)]
+        for row, keep in zip(matrix, evaluated)
+    ]
+    return {"states": states, "blocks": blocks, "matrix": cells}
+
+
+def _emit_overlap(leg: str, pairs, mbar_run=None):
+    """Write the job monitor's ``overlap`` event for one leg. Never raises.
+
+    Parameters
+    ----------
+    leg : str
+        ``complex``, ``ligand`` or ``receptor``.
+    pairs : pandas.DataFrame or None
+        ``als_refine.adjacent_pair_overlaps`` table, or None when it was not computed. Each pair
+        carries its two MBAR state keys, so the monitor can find the two windows.
+    mbar_run : tuple, optional
+        ``compute_mbar`` output; adds the overlap matrix (see ``_overlap_matrix``).
+
+    Each part is built on its own, so one failing does not drop the other.
+    """
+    fields = {}
+    if pairs is not None:
+        try:
+            fields["pairs"] = [
+                {
+                    "a": _key_list(row.a),
+                    "b": _key_list(row.b),
+                    "o_pair": None if pd.isna(row.o_pair) else round(float(row.o_pair), 4),
+                    "status": row.status,
+                }
+                for row in pairs.itertuples(index=False)
+            ]
+        except Exception:
+            pass
+    if mbar_run is not None:
+        try:
+            fields.update(_overlap_matrix(mbar_run))
+        except Exception:
+            pass
+    if fields:
+        status.emit("overlap", leg=leg, **fields)
+
+
+def leg_pair_overlaps(job, mbar_run, leg: str, required: bool = True):
     """Two-state overlap of every adjacent pair in one leg, from its Phase-7 energy matrix.
+
+    Also writes an ``overlap`` status event, so the job monitor can flag weak neighbours.
 
     Parameters
     ----------
     mbar_run : tuple
         ``compute_mbar`` output; ``[1]`` is the cycle-ordered reduced-energy matrix.
     leg : str
-        ``complex``, ``ligand`` or ``receptor`` (for the log).
+        ``complex``, ``ligand`` or ``receptor`` (for the log and the event).
+    required : bool, optional
+        True when post-production ALS reads the result, so a failure here fails the run. False
+        when only the monitor uses it: a failure is logged and the run goes on.
 
     Returns
     -------
-    pandas.DataFrame
-        ``als_refine.adjacent_pair_overlaps`` table.
+    pandas.DataFrame or None
+        ``als_refine.adjacent_pair_overlaps`` table; None when it failed and was not required.
     """
-    pairs = als_refine.adjacent_pair_overlaps(als_refine.subsample_like_production(mbar_run[1]))
-    job.fileStore.logToMaster(
-        f"[ALS] {leg}: {len(pairs)} adjacent pairs, smallest two-state overlap "
-        f"{pairs.o_pair.min():.4f}"
-    )
+    prefix = "[ALS]" if required else "[overlap]"
+    try:
+        pairs = als_refine.adjacent_pair_overlaps(als_refine.subsample_like_production(mbar_run[1]))
+    except Exception as exc:
+        if required:
+            raise
+        job.fileStore.logToMaster(f"{prefix} {leg}: two-state overlaps not computed ({exc!r})")
+        pairs = None
+    else:
+        job.fileStore.logToMaster(
+            f"{prefix} {leg}: {len(pairs)} adjacent pairs, smallest two-state overlap "
+            f"{pairs.o_pair.min():.4f}"
+        )
+    # The overlap matrix goes out even when the pairs failed (see _emit_overlap).
+    _emit_overlap(leg, pairs, mbar_run)
     return pairs
 
 

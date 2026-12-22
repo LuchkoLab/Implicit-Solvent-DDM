@@ -31,7 +31,7 @@ workflow + Toil workers  ──write──►   <complex>_job_NNN.txt          (
 | `implicit_solvent_ddm/status.py` | Writes the status events. Never raises, does nothing when not configured. |
 | `implicit_solvent_ddm/monitor.py` | Reads logs, status events and the message bus; builds the views; runs the web server (`python -m implicit_solvent_ddm.monitor`). |
 | `implicit_solvent_ddm/monitor_page.html` | The page (HTML, CSS and JavaScript in one file); ships with the package through `MANIFEST.in`'s `graft`. |
-| `implicit_solvent_ddm/tests/test_monitor.py` | 24 tests; no AMBER, no Toil workflow. |
+| `implicit_solvent_ddm/tests/test_monitor.py` | 28 tests; no AMBER, no Toil workflow. |
 | `features/job_monitor.md` | This report. |
 
 ### `status.py`

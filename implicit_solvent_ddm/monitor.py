@@ -497,6 +497,111 @@ def cycle_key(window, endstate_label=None, mode=None):
     return (_CYCLE_RANK.get(kind, len(_CYCLE_RANK)), value is None, value or 0.0)
 
 
+def mbar_key(window, leg):
+    """The window's state key as the energy matrix spells it (``block_mbar.state_key``), e.g.
+    ``("lambda_window", "78.5", "1.0", "-2.0_8.0")``: numbers as ``str(float(v))``, and the
+    orientational value only in the complex leg, as the apo legs' keys carry the conformational
+    alone. None when the plan entry lacks a field the key needs."""
+
+    def fmt(value):
+        try:
+            return str(float(value))
+        except (TypeError, ValueError):
+            return str(value)
+
+    try:
+        con = fmt(window["conformational_restraint"])
+        orient = window.get("orientational_restraints") if leg == "complex" else None
+        restraints = con if orient is None else f"{con}_{fmt(orient)}"
+        return (str(window["state_label"]), fmt(window["extdiel"]), fmt(window["charge"]), restraints)
+    except KeyError:
+        return None
+
+
+def overlap_view(event, windows, leg, threshold, endstate_label=None, mode=None):
+    """One leg's overlap, from its latest ``overlap`` event, matched to the leg's windows: the MBAR
+    overlap matrix for the heat map, and the two-state overlap of each neighbouring pair.
+
+    Parameters
+    ----------
+    event : dict or None
+        The leg's latest ``overlap`` event.
+    windows : dict
+        The leg's plan windows, by folder.
+    leg : str
+        Leg name, for :func:`mbar_key` and the labels.
+    threshold : float or None
+        The run's ``min_degree_overlap``; a scored pair below it is ``weak``.
+    endstate_label, mode : str, optional
+        As for :func:`window_label`.
+
+    Returns
+    -------
+    dict or None
+        None before the event; otherwise
+
+        - ``states``: the matrix axis in MBAR order, each with ``dir`` (window folder, None when no
+          window has that key), ``label`` and ``group``;
+        - ``blocks``: each block's state indices for a banded solve, None for a dense one;
+        - ``matrix``: N rows of N overlaps, None where a banded solve never evaluated the cell;
+        - ``pairs``: neighbouring pairs in cycle order, each with ``a``/``b`` (folder or None),
+          ``a_label``/``b_label``, ``a_index``/``b_index`` (place on the matrix axis, or None),
+          ``o_pair``, ``status`` and ``flag`` (``weak``, ``unscored``, ``solve_failed`` or None);
+        - ``threshold``, ``smallest`` (lowest scored two-state overlap) and ``flagged`` (count).
+
+        A part the workflow could not compute comes as an empty list.
+    """
+    if not event:
+        return None
+    by_key = {}
+    for folder, window in windows.items():
+        key = mbar_key(window, leg)
+        if key is not None:
+            by_key.setdefault(key, folder)
+
+    def describe(key):
+        """(folder, label, group) of the window with this key; the raw key when none has it."""
+        folder = by_key.get(key)
+        if folder:
+            window = windows[folder]
+            group = group_name(str(window.get("state_label", "?")), endstate_label)
+            return folder, window_label(window, endstate_label, leg, mode), group
+        group = group_name(key[0], endstate_label) if key else "?"
+        return None, "(" + ", ".join(key) + ")", group
+
+    keys = [tuple(str(k) for k in state) for state in event.get("states") or []]
+    index = {key: i for i, key in enumerate(keys)}
+    states = []
+    for key in keys:
+        folder, text, group = describe(key)
+        states.append({"dir": folder, "label": text, "group": group})
+
+    pairs = []
+    for pair in event.get("pairs") or []:
+        view = {"o_pair": pair.get("o_pair"), "status": pair.get("status")}
+        for side in ("a", "b"):
+            key = tuple(str(k) for k in pair.get(side) or ())
+            view[side], view[side + "_label"], _ = describe(key)
+            view[side + "_index"] = index.get(key)
+        if view["status"] != "ok":
+            view["flag"] = view["status"] or "unscored"
+        elif threshold is not None and view["o_pair"] is not None and view["o_pair"] < threshold:
+            view["flag"] = "weak"
+        else:
+            view["flag"] = None
+        pairs.append(view)
+    scored = [p["o_pair"] for p in pairs if p["status"] == "ok" and p["o_pair"] is not None]
+    return {
+        "states": states,
+        "blocks": event.get("blocks"),
+        "matrix": event.get("matrix") or [],
+        "pairs": pairs,
+        "threshold": threshold,
+        "smallest": min(scored) if scored else None,
+        "flagged": sum(p["flag"] is not None for p in pairs),
+    }
+
+
 class _Tail:
     """Reads only what was appended to a file since the last call."""
 
@@ -898,6 +1003,9 @@ class EventState:
                 if old and old["cell"] in ("scheduled", "cached") and new["cell"] not in ("scheduled", "cached"):
                     continue
                 row[column] = new
+        elif kind == "overlap":
+            # Events arrive in time order, so a later adaptive-lambda round replaces the earlier one.
+            self._leg(event.get("leg", "?"))["overlap"] = event
         elif kind in ("job_start", "job_end", "job_fail"):
             key = (event.get("output_dir"), event.get("runtype") or "")
             job = self.jobs.setdefault(
@@ -1050,6 +1158,15 @@ class EventState:
                     ],
                     "rows": rows,
                 }
+                # The leg's overlap heat map and flagged neighbour pairs; None until its MBAR has run.
+                leg_view["overlap"] = overlap_view(
+                    leg.get("overlap"),
+                    leg["windows"],
+                    name,
+                    _number(self.start or {}, "min_degree_overlap"),
+                    self.endstate_label,
+                    mode,
+                )
             views.append(leg_view)
         return views
 

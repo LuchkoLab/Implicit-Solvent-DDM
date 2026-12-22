@@ -9,33 +9,41 @@
   Data comes from the monitor's read-only JSON endpoints (/api/status, /api/toil, ...).
 -->
 <style>
-/* Colours by role. Status colours are fixed in both modes and always come with an icon and a
-   label, never colour alone. Dark values follow the OS setting. */
+/* Colours by role, from Catppuccin (https://github.com/catppuccin/catppuccin): Latte in light mode,
+   Mocha in dark mode, following the OS setting. Status colours always come with an icon and a
+   label, never colour alone. Text and icons on a status colour use --on-colour (Catppuccin's
+   "On Accent": Base); on yellow they stay near-black, which reads in both flavours. */
 :root {
   color-scheme: light;
-  --page: #f9f9f9;
-  --surface: #ffffff;
-  --text: #191919;
-  --text-2: #666666;
-  --hairline: #e7e7e7;
-  --border: rgba(11, 11, 11, 0.10);
-  --accent: #257de0;
-  --good: #0aac23;
-  --warning: #fbb315;
-  --serious: #f18a59;
-  --critical: #dc3c3d;
+  --page: #e6e9ef;      /* Latte mantle */
+  --surface: #eff1f5;   /* base */
+  --text: #4c4f69;      /* text */
+  --text-2: #6c6f85;    /* subtext0 */
+  --hairline: #ccd0da;  /* surface0 */
+  --border: #bcc0cc;    /* surface1 */
+  --accent: #1e66f5;    /* blue */
+  --good: #40a02b;      /* green */
+  --warning: #df8e1d;   /* yellow */
+  --serious: #fe640b;   /* peach */
+  --critical: #d20f39;  /* red */
+  --on-colour: #eff1f5; /* base */
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --page: #0b0b0b;
-    --surface: #191919;
-    --text: #efefef;
-    --text-2: #9c9c9c;
-    --hairline: #303030;
-    --border: rgba(255, 255, 255, 0.10);
-    --accent: #338ced;
+    --page: #181825;      /* Mocha mantle */
+    --surface: #1e1e2e;   /* base */
+    --text: #cdd6f4;      /* text */
+    --text-2: #a6adc8;    /* subtext0 */
+    --hairline: #313244;  /* surface0 */
+    --border: #45475a;    /* surface1 */
+    --accent: #89b4fa;    /* blue */
+    --good: #a6e3a1;      /* green */
+    --warning: #f9e2af;   /* yellow */
+    --serious: #fab387;   /* peach */
+    --critical: #f38ba8;  /* red */
+    --on-colour: #1e1e2e; /* base */
   }
 }
 body { margin: 0; background: var(--page); color: var(--text); font-size: 14px; line-height: 1.4; }
@@ -247,6 +255,33 @@ td.cell:hover { outline: 2px solid var(--text-2); outline-offset: 1px; }
 .matrix-box .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; }
 .matrix-box .legend .key { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { .cell[data-c="running"] { animation: none; } }
+
+/* Overlap heat map, one per leg, in a box like the re-scoring matrix. Colour = MBAR overlap on a
+   square-root scale (--o, set per cell), so the small values of a dense solve still show; blank = a
+   cell a banded solve never evaluated; thin lines (--edges) = the edges of each block MBAR solved;
+   red outline and "!" = neighbours whose two-state overlap is below the run's min_degree_overlap;
+   yellow outline and "?" = a neighbour pair that could not be scored. */
+/* Heat colours, 0 to 1, mixed in oklab: light = Latte blue on the base; dark = Mocha mauve's hue, darkened
+   so low overlap stands off the base (and apart from blank cells), to Mocha peach. */
+:root { --heat-lo: var(--surface); --heat-hi: var(--accent); }
+@media (prefers-color-scheme: dark) { :root { --heat-lo: #663e8e; --heat-hi: #fab387; } }
+.hcell {
+  box-sizing: border-box; width: 14px; height: 14px; padding: 0; border-radius: 2px;
+  font-size: 9px; font-weight: 700; line-height: 14px; text-align: center; color: var(--text);
+  background-color: color-mix(in oklab, var(--heat-hi) var(--o, 0%), var(--heat-lo));
+  box-shadow: var(--edges, none);
+}
+.hcell.na { background: none; outline: 1px dotted var(--border); outline-offset: -1px; }
+.hcell[data-flag="weak"] { outline: 2px solid var(--critical); outline-offset: -2px; color: var(--critical); }
+.hcell[data-flag="unscored"], .hcell[data-flag="solve_failed"] { outline: 2px solid var(--warning); outline-offset: -2px; }
+td.hcell:hover { outline: 2px solid var(--text-2); outline-offset: 1px; }
+.heat-scale {
+  display: inline-block; width: 120px; height: 10px; border-radius: 2px; vertical-align: -1px;
+  background: linear-gradient(to right, var(--heat-lo), color-mix(in oklab, var(--heat-hi) 25%, var(--heat-lo)),
+    color-mix(in oklab, var(--heat-hi) 50%, var(--heat-lo)), color-mix(in oklab, var(--heat-hi) 75%, var(--heat-lo)),
+    var(--heat-hi));
+  box-shadow: inset 0 0 0 1px var(--border);
+}
 
 /* What failed: per error, the ✖ icon and its line, then Likely / Check; its failed jobs as boxes; their
    output in monospace boxes that wrap long lines and scroll past 24 lines, opening at the last line
@@ -668,6 +703,83 @@ function renderMatrix(leg, failAt) {
     </details>`;
 }
 
+// Overlap heat map of one leg, in a closed box under the re-scoring matrix (styles: .hcell). Rows and
+// columns are the leg's states in MBAR's order; colour is the MBAR overlap, a dotted empty cell where a
+// banded solve never evaluated it, with thin lines on each block's edges. Neighbour pairs whose two-state
+// overlap is below the run's min_degree_overlap are marked "!" (both cells), pairs that could not be
+// scored "?"; the flagged pairs are also listed under the map. The legend shows "?" only when a pair has it.
+function renderOverlap(leg) {
+  const o = leg.overlap;
+  if (!o || (!o.states.length && !o.pairs.length)) return ""; // the leg's MBAR has not run yet
+  const st = o.states;
+  const n = st.length;
+  const edges = st.map(() => st.map(() => []));
+  for (const b of o.blocks || []) {
+    const lo = b[0], hi = b[b.length - 1];
+    for (const i of b) for (const j of b) {
+      if (i === lo) edges[i][j].push("inset 0 1px 0 var(--text-2)");
+      if (i === hi) edges[i][j].push("inset 0 -1px 0 var(--text-2)");
+      if (j === lo) edges[i][j].push("inset 1px 0 0 var(--text-2)");
+      if (j === hi) edges[i][j].push("inset -1px 0 0 var(--text-2)");
+    }
+  }
+  const neighbour = new Map(); // "i,j" -> its neighbour pair, both ways round
+  for (const p of o.pairs) {
+    if (p.a_index == null || p.b_index == null) continue;
+    neighbour.set(`${p.a_index},${p.b_index}`, p);
+    neighbour.set(`${p.b_index},${p.a_index}`, p);
+  }
+  const twoState = (p) => (p.o_pair == null ? (p.status || "not scored").replace("_", " ") : p.o_pair.toFixed(4));
+  const below = (p) => (p.flag === "weak" ? ` (below ${o.threshold})` : "");
+  let table = "";
+  if (n && o.matrix.length === n) {
+    const gap = st.map((s, i) => (i > 0 && s.group !== st[i - 1].group ? `<td class="gap"></td>` : ""));
+    const head = st.map((s, i) => `${gap[i]}<th scope="col" class="col" title="${esc(s.label)}">${i + 1}</th>`).join("");
+    const body = o.matrix.map((row, i) => {
+      const cells = row.map((v, j) => {
+        const p = neighbour.get(`${i},${j}`);
+        const flag = (p && p.flag) || "";
+        let tip = `${st[i].label} × ${st[j].label} · MBAR overlap ${v == null ? "not evaluated" : v.toFixed(3)}`;
+        if (p) tip += ` · two-state overlap ${twoState(p)}${below(p)}`;
+        const style = [
+          v == null ? "" : `--o:${Math.round(100 * Math.sqrt(Math.min(1, Math.max(0, v))))}%`,
+          edges[i][j].length ? `--edges:${edges[i][j].join(",")}` : "",
+        ].filter(Boolean).join(";");
+        return `${gap[j]}<td class="hcell${v == null ? " na" : ""}"${flag ? ` data-flag="${esc(flag)}"` : ""}` +
+          `${style ? ` style="${style}"` : ""} title="${esc(tip)}">${flag === "weak" ? "!" : flag ? "?" : ""}</td>`;
+      }).join("");
+      return `<tr><th scope="row"><span class="num">${i + 1}</span> ${esc(st[i].label)}</th>${cells}</tr>`;
+    }).join("");
+    table = `<div class="matrix-scroll"><table class="matrix" aria-label="Overlap heat map, ${esc(leg.name)}">
+        <thead><tr><th></th>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+  }
+  const flagged = o.pairs.filter((p) => p.flag).map((p) =>
+    `<li>${p.flag === "weak" ? "!" : "?"} ${esc(p.a_label)} ↔ ${esc(p.b_label)}: two-state overlap ` +
+    `${twoState(p)}${below(p)}</li>`).join("");
+  const inline = "display:inline-block;vertical-align:-3px";
+  const key = [
+    `<span class="key">0 <span class="heat-scale"></span> 1 &nbsp;MBAR overlap (square-root scale)</span>`,
+    o.blocks ? `<span class="key"><span class="hcell na" style="${inline}"></span> not evaluated ` +
+      `(outside the MBAR blocks)</span>` : "",
+    `<span class="key"><span class="hcell" data-flag="weak" style="${inline}">!</span> neighbours below ` +
+      `${o.threshold ?? "the threshold"} (two-state overlap)</span>`,
+    o.pairs.some((p) => p.flag && p.flag !== "weak") ?
+      `<span class="key"><span class="hcell" data-flag="unscored" style="${inline}">?</span> neighbours not scored</span>` : "",
+  ].filter(Boolean).join("");
+  const summary = [
+    o.smallest != null ? `smallest neighbour overlap ${o.smallest.toFixed(3)}` : "",
+    o.flagged ? `${o.flagged} flagged` : o.threshold != null && o.pairs.length ? "no weak neighbours" : "",
+    o.blocks ? `${o.blocks.length} MBAR blocks` : n ? "one MBAR" : "",
+  ].filter(Boolean).join(" · ");
+  const id = `${leg.leg}:overlap`;
+  return `<details class="matrix-box" data-leg="${esc(id)}"${openMatrices.has(id) ? " open" : ""}>
+      <summary>Overlap <span class="muted">· ${summary}</span></summary>
+      ${table}
+      ${flagged ? `<ul class="muted">${flagged}</ul>` : ""}
+      <p class="legend muted">${key}</p>
+    </details>`;
+}
+
 // Remember which matrices are open; "toggle" does not bubble, so listen in the capture phase.
 document.getElementById("panel-runs").addEventListener("toggle", (event) => {
   const box = event.target;
@@ -702,6 +814,7 @@ function renderLeg(leg, failAt) {
         <span>${legCounts("MD", leg.md)}</span><span>${legCounts("re-scoring", leg.rescore)}</span></div>
       ${table}
       ${renderMatrix(leg, failAt)}
+      ${renderOverlap(leg)}
     </section>`;
 }
 
@@ -712,6 +825,9 @@ function renderDetail(run) {
     run.last_activity != null ? `last activity ${fmtAgo(run.last_activity, Date.now() / 1000)}` : "",
     run.run.slurm_job_id ? `Slurm ${esc(run.run.slurm_job_id)}` : "",
     run.run.host ? `on ${esc(run.run.host)}` : "",
+    // What the job was given (run_start), e.g. "2 × RTX 5000 Ada · 16 CPUs"; nvidia-smi's names shortened.
+    run.run.gpus ? `${esc(run.run.gpus)} × ${esc(String(run.run.gpu_type || "GPU").replace(/NVIDIA |\s*Generation/g, ""))}` : "",
+    run.run.cpus ? `${esc(run.run.cpus)} CPUs` : "",
   ].filter(Boolean).join(" · ");
   const attempts = run.attempts.map((a) => {
     const s = STATES[a.state] || { label: a.state, icon: "?" };

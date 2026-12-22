@@ -147,6 +147,39 @@ def _allocated_gpu_count() -> int:
         return 0
 
 
+def _allocated_resources() -> dict:
+    """GPUs and CPUs this job was given, for the job monitor's run header ("2 × RTX 5000 Ada · 16 CPUs").
+
+    Returns ``gpus`` (a count, as above), ``gpu_type`` (nvidia-smi's name, e.g. "NVIDIA RTX 5000 Ada
+    Generation"; several names joined with " / " if the GPUs differ; None with no GPU or no
+    nvidia-smi) and ``cpus`` (Slurm's CPUs on this node, else the cores this process may run on).
+    Never raises: the header is only information.
+    """
+    gpus = _allocated_gpu_count()
+    gpu_type = None
+    if gpus:
+        try:
+            import subprocess
+
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=30,
+            )
+            names = dict.fromkeys(ln.strip() for ln in out.stdout.splitlines() if ln.strip())
+            gpu_type = " / ".join(names) or None
+        except Exception:
+            pass  # the count alone still shows
+    cpus = None
+    for var in ("SLURM_CPUS_ON_NODE", "SLURM_CPUS_PER_TASK"):
+        value = os.environ.get(var, "").strip()
+        if value.isdigit():
+            cpus = int(value)
+            break
+    if cpus is None:
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    return {"gpus": gpus, "gpu_type": gpu_type, "cpus": cpus}
+
+
 def _slots_to_visible_devices(acquired, allocated_gpus, windows_per_gpu=1):
     """Map acquired Toil accelerator slots to a ``CUDA_VISIBLE_DEVICES`` string.
 
@@ -429,6 +462,11 @@ def main():
         # What the restraint-ladder values mean, so the monitor can label them: "force" -> 2^p spring
         # constants, "rmsd" -> RMSD tolerances r3 in Angstrom (the same test matrix_order uses).
         restraint_coordinate="rmsd" if config.intermediate_args.rmsd_mode else "force",
+        # Below this the monitor flags two neighbouring windows as weak overlap: the run's own ALS
+        # threshold, on the two-state scale min(O_ab, O_ba) (see als_refine.py).
+        min_degree_overlap=config.intermediate_args.min_degree_overlap,
+        # GPUs and CPUs this job was given, for the monitor's run header: gpus, gpu_type, cpus.
+        **_allocated_resources(),
     )
     # How to open the job monitor from a laptop (see implicit_solvent_ddm/monitor.py).
     port = 8000 + os.getuid() % 1000

@@ -292,3 +292,77 @@ def test_log_viewer_serves_only_the_logs_it_found(tmp_path):
     assert monitor.read_log(str(other), 1, 10, allowed) is None
     view = monitor.read_log(str(log), 2, 10, allowed)
     assert view["lines"] == [[1, "first", False], [2, "", True], [3, "third", False]]
+
+
+# ---- the overlap heat map ----
+
+def test_mbar_key_matches_the_energy_matrix():
+    window = _complex_window("lambda_window", -2, 8)
+    # Numbers as str(float(v)), as block_mbar.state_key writes them; the apo legs' keys carry the
+    # conformational restraint alone.
+    assert monitor.mbar_key(window, "complex") == ("lambda_window", "78.5", "1.0", "-2.0_8.0")
+    assert monitor.mbar_key(window, "ligand") == ("lambda_window", "78.5", "1.0", "-2.0")
+    assert monitor.mbar_key({"state_label": "remd"}, "ligand") is None  # a plan entry missing fields
+
+
+def _ligand_window(folder, label, con, needs_md=True):
+    return _window(folder, label, needs_md, conformational_restraint=con, orientational_restraints=8.0,
+                   charge=1.0, extdiel=78.5)
+
+
+# A ligand leg after its MBAR: four states, keyed as the workflow's overlap event writes them, solved
+# banded in two blocks that share state 2; the cells outside the blocks were never evaluated.
+OVERLAP_PLAN = ("plan", dict(leg="ligand", md_only=False, windows=[
+    _ligand_window("/e", "remd", 0.0, needs_md=False),
+    *(_ligand_window(f"/l{p}", "lambda_window", float(p)) for p in (-4, -3, -2)),
+]))
+STATES = [["remd", "78.5", "1.0", "0.0"], ["lambda_window", "78.5", "1.0", "-4.0"],
+          ["lambda_window", "78.5", "1.0", "-3.0"], ["lambda_window", "78.5", "1.0", "-2.0"]]
+BANDED = dict(leg="ligand", states=STATES, blocks=[[0, 1, 2], [2, 3]], matrix=[
+    [0.6, 0.3, 0.1, None], [0.3, 0.5, 0.2, None], [0.1, 0.2, 0.6, 0.4], [None, None, 0.4, 0.6]], pairs=[
+    {"a": STATES[0], "b": STATES[1], "o_pair": 0.25, "status": "ok"},
+    {"a": STATES[1], "b": STATES[2], "o_pair": 0.012, "status": "ok"},  # below min_degree_overlap
+    {"a": STATES[2], "b": STATES[3], "o_pair": None, "status": "unscored"},
+])
+
+
+def test_no_overlap_until_the_legs_mbar_has_run(tmp_path):
+    _write_attempt(tmp_path, "ligA", RUNNING)
+    (leg,) = _batch(tmp_path).run("ligA", now=T0 + 60)["legs"]
+    assert leg["overlap"] is None
+
+
+def test_banded_overlap_matched_to_windows_and_flagged(tmp_path):
+    events = _start("ligA", restraint_coordinate="force", min_degree_overlap=0.04) + [
+        OVERLAP_PLAN, ("overlap", BANDED)]
+    _write_attempt(tmp_path, "ligA", events)
+    (leg,) = _batch(tmp_path).run("ligA", now=T0 + 60)["legs"]
+    view = leg["overlap"]
+    assert [s["dir"] for s in view["states"]] == ["/e", "/l-4", "/l-3", "/l-2"]
+    assert [s["label"] for s in view["states"]][:2] == ["Endstate", "Restraint ladder · conf 2^-4"]
+    assert view["blocks"] == [[0, 1, 2], [2, 3]]
+    assert view["matrix"][0][3] is None  # outside both blocks
+    assert [p["flag"] for p in view["pairs"]] == [None, "weak", "unscored"]
+    assert (view["pairs"][1]["a_index"], view["pairs"][1]["b_index"]) == (1, 2)
+    assert (view["threshold"], view["smallest"], view["flagged"]) == (0.04, 0.012, 2)
+    json.dumps(view, allow_nan=False)  # the page gets strict JSON
+
+
+def test_dense_overlap_keeps_the_latest_round(tmp_path):
+    dense = [[0.7, 0.3], [0.3, 0.7]]
+    other = ["electrostatics", "78.5", "0.5", "-2.0"]  # a key no plan window has
+    older = dict(leg="ligand", states=STATES[:2], blocks=None, matrix=dense, pairs=[])
+    newer = dict(leg="ligand", states=[STATES[0], other], blocks=None, matrix=dense,
+                 pairs=[{"a": STATES[0], "b": other, "o_pair": 0.3, "status": "ok"}])
+    events = _start("ligA", restraint_coordinate="force", min_degree_overlap=0.04) + [
+        OVERLAP_PLAN, ("overlap", older), ("overlap", newer)]
+    _write_attempt(tmp_path, "ligA", events)
+    batch = _batch(tmp_path)
+    (leg,) = batch.run("ligA", now=T0 + 60)["legs"]
+    view = leg["overlap"]
+    # A later adaptive-lambda round replaces the earlier one; a dense solve has no blocks.
+    assert view["blocks"] is None and view["matrix"] == dense
+    assert view["states"][1] == {"dir": None, "label": "(electrostatics, 78.5, 0.5, -2.0)", "group": "electrostatics"}
+    assert view["pairs"][0]["flag"] is None and view["flagged"] == 0
+    # The batch overview, refreshed for every run, does not carry the matrices.
+    assert "o_pair" not in json.dumps(batch.overview(now=T0 + 60))
