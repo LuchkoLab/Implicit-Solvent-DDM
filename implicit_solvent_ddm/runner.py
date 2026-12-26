@@ -579,7 +579,9 @@ class IntermidateRunner(Job):
                 # fileStore.logToMaster(f"state args: {post_simulation.directory_args}")
 
                 _export = self.config.system_settings.export_intermediate_files
+                _keep_mdout = self.config.system_settings.keep_post_analysis_mdout
                 post_process_job.export_network = _export
+                post_process_job.keep_mdout = _keep_mdout
                 if rmsd_series_job is not None:
                     rmsd_series_job.addChild(post_process_job)
                 else:
@@ -598,7 +600,11 @@ class IntermidateRunner(Job):
                     # promise, and skip the parquet cache write (compress=False) so
                     # nothing touches output_dir. The dataframe still reaches MBAR via rv().
                     compress=_export,
-                    mdout_id=(None if _export else post_process_job.rv()),
+                    # The mdout is read from the network output_dir only when it was
+                    # actually exported there, i.e. export on AND the text is being kept.
+                    # Otherwise it exists solely in the jobStore, so take the promise.
+                    mdout_id=(None if (_export and _keep_mdout) else post_process_job.rv()),
+                    keep_mdout=_keep_mdout,
                 )
 
                 self.post_output.append(data_frame.rv())

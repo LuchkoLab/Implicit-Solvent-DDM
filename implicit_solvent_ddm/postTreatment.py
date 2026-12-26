@@ -412,6 +412,7 @@ def create_mdout_dataframe(
     rmsd_series=None,
     nfe_params=None,
     endstate_label: str = "endstate",
+    keep_mdout: bool = False,
 ) -> pd.DataFrame:
     """Parse one ``imin=5`` mdout into the row block MBAR consumes.
 
@@ -437,6 +438,9 @@ def create_mdout_dataframe(
         shared ``r1``, ``r2``, ``r4``; built by ``IntermediateRunner._rmsd_post_analysis_inputs``.
     endstate_label : str, optional
         State label that carries no restraint, so no bias is added to it.
+    keep_mdout : bool, optional
+        Keep the mdout after it has been parsed. False (the default) deletes it, but only
+        when it was read from ``output_dir`` AND the parquet that replaces it was written.
 
     Returns
     -------
@@ -524,7 +528,21 @@ def create_mdout_dataframe(
         )
         # data.to_parquet(f"{output_dir}/simulation_mdout.zip",  compression="gzip")
 
-    # if os.path.exists(mdout):
-    #     os.remove(mdout)
+        # The parquet just written is the ONLY artifact anything downstream reads: the
+        # runner's warm-resume check (_read_cached_cell), the MBAR consolidation and every
+        # ALS round load it, never the mdout. An imin=5 mdout prints a 20-line FINAL RESULTS
+        # block per frame, so a 10k-frame re-score writes ~7.4 MB of banner text to report
+        # the 10k energies the parquet holds in ~0.6 MB -- and MBAR needs N^2 of these per
+        # leg, which made post-processing ~85% of a finished run's disk. Deleting it here
+        # was the original behaviour (os.remove since 49be875); f34b778 commented it out
+        # while debugging a Fortran crash in post-analysis and never restored it, so set
+        # keep_post_analysis_mdout: True rather than commenting this out again.
+        #
+        # Guarded on mdout_id is None: with export_intermediate_files off the mdout is a
+        # jobStore file Toil owns (readGlobalFile can hand back a hard link into its cache)
+        # and no parquet is written to stand in for it. Inside `if compress` for the same
+        # reason -- never drop the text unless its parsed replacement is on disk.
+        if not keep_mdout and mdout_id is None and os.path.exists(mdout):
+            os.remove(mdout)
 
     return data

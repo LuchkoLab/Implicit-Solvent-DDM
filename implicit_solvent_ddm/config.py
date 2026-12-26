@@ -169,6 +169,10 @@ class SystemSettings:
         Memory required for job (e.g., '5G').
     disk : Optional[Union[int, str]]
         Disk space required for job (e.g., '5G').
+    keep_post_analysis_mdout : bool
+        Keep each post-analysis ``imin=5`` mdout after it has been parsed into
+        ``simulation_mdout.parquet.gzip``. Defaults to False: the text is ~12x the parquet
+        and nothing downstream reads it. Set True when debugging a post-analysis crash.
     """
 
     mpi_command: str = field(default=None)
@@ -191,6 +195,14 @@ class SystemSettings:
     # trajectory FileID, post-analysis consumes it as inptraj, and create_mdout_dataframe
     # reads the mdout from the jobStore. Only final results are written. Used to measure
     # workflow timing with the network read/write cost removed.
+    keep_post_analysis_mdout: bool = field(default=False)
+    # When False (the default) each post-analysis imin=5 mdout is deleted as soon as
+    # create_mdout_dataframe has parsed it into simulation_mdout.parquet.gzip. Nothing
+    # downstream reads the mdout -- warm resume (_read_cached_cell), MBAR and the ALS
+    # rounds all load the parquet -- and sander prints a 20-line FINAL RESULTS block per
+    # frame, so a 10k-frame re-score spends ~7.4 MB of text on 10k numbers the parquet
+    # holds in ~0.6 MB. Across an N^2 MBAR cross-evaluation that is ~85% of a run's disk.
+    # Set True to keep the text for debugging a post-analysis crash.
 
 
     def __post_init__(self):
