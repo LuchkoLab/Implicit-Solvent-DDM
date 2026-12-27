@@ -431,8 +431,7 @@ class IntermidateRunner(Job):
                 md_traj,
             )
         )
-        # Keyed by the label exactly as the state carries it (rounded to 3 decimals), resolved
-        # through the ladder value the MD's cv.in was written from.
+        # Keyed by the label as the state carries it (rounded to 3 decimals).
         anchors = {
             round(float(label), 3): args.rmsd_group_anchors(args.ladder_value_for_label(label))
             for label in args.exponent_conformational_forces_list
@@ -600,9 +599,8 @@ class IntermidateRunner(Job):
                     # promise, and skip the parquet cache write (compress=False) so
                     # nothing touches output_dir. The dataframe still reaches MBAR via rv().
                     compress=_export,
-                    # The mdout is read from the network output_dir only when it was
-                    # actually exported there, i.e. export on AND the text is being kept.
-                    # Otherwise it exists solely in the jobStore, so take the promise.
+                    # Read from output_dir only when it was exported there; otherwise it
+                    # exists only in the jobStore, so take the promise.
                     mdout_id=(None if (_export and _keep_mdout) else post_process_job.rv()),
                     keep_mdout=_keep_mdout,
                 )

@@ -171,8 +171,7 @@ class SystemSettings:
         Disk space required for job (e.g., '5G').
     keep_post_analysis_mdout : bool
         Keep each post-analysis ``imin=5`` mdout after it has been parsed into
-        ``simulation_mdout.parquet.gzip``. Defaults to False: the text is ~12x the parquet
-        and nothing downstream reads it. Set True when debugging a post-analysis crash.
+        ``simulation_mdout.parquet.gzip``. Default False; set True to debug a post-analysis crash.
     """
 
     mpi_command: str = field(default=None)
@@ -196,13 +195,8 @@ class SystemSettings:
     # reads the mdout from the jobStore. Only final results are written. Used to measure
     # workflow timing with the network read/write cost removed.
     keep_post_analysis_mdout: bool = field(default=False)
-    # When False (the default) each post-analysis imin=5 mdout is deleted as soon as
-    # create_mdout_dataframe has parsed it into simulation_mdout.parquet.gzip. Nothing
-    # downstream reads the mdout -- warm resume (_read_cached_cell), MBAR and the ALS
-    # rounds all load the parquet -- and sander prints a 20-line FINAL RESULTS block per
-    # frame, so a 10k-frame re-score spends ~7.4 MB of text on 10k numbers the parquet
-    # holds in ~0.6 MB. Across an N^2 MBAR cross-evaluation that is ~85% of a run's disk.
-    # Set True to keep the text for debugging a post-analysis crash.
+    # False deletes each mdout once create_mdout_dataframe has written its parquet; the text is
+    # ~12x the parquet and nothing downstream reads it.
 
 
     def __post_init__(self):
@@ -928,12 +922,9 @@ class IntermediateStateArgs:
     rmsd_r4: float = 1000.0                     # mirrors the r4=1000 convention of the &rst templates
     rmsd_output_freq: int = 250                 # &pmd output_freq (pmd.txt), MD only
     # --- RMSD restraint on the FORCE-CONSTANT ladder (conformational_restraint: rmsd). ---
-    # Drop-in replacement for the pairwise network: the ladder is still exponent_conformational_forces
-    # (k = rmsd_force_scale * 2^exponent), so ordering, labels, the anchor and the Boresch distance
-    # ladder are exactly those of pairwise mode. Each colvar group is a flat bottom with a FIXED upper
-    # edge r3 at the edge of its thermal RMSD, so the restraint only trims excursions and saturates
-    # into a hard wall as k grows: its free energy is bounded, unlike a harmonic r3 = 0 anchor, whose
-    # cost grows as (3N - 6)/2 kT ln k and fights thermal vibration.
+    # Walks the same exponent_conformational_forces ladder as pairwise mode
+    # (k = rmsd_force_scale * 2^exponent) with each group's flat-bottom edge r3 held fixed, so the
+    # restraint saturates into a wall instead of fighting thermal vibration like a harmonic r3 = 0.
     conformational_restraint: str = "pairwise"  # pairwise | rmsd; rmsd_tolerance_windows implies rmsd
     rmsd_force_scale: float = 1.0               # k_RMSD (kcal/mol/A^2) = scale * 2^exponent
     rmsd_receptor_tolerance: float = 0.4        # r3 (A) of the receptor group; cb7 heavy atoms sit at 0.3-0.4 A
@@ -1016,10 +1007,8 @@ class IntermediateStateArgs:
     def rmsd_restraints(self) -> bool:
         """Whether NFE RMSD collective variables replace the pairwise conformational network.
 
-        True for both ladders: the tolerance ladder (``rmsd_tolerance_windows``, where the
-        conformational slot carries Angstrom tolerances) and the force-constant ladder
-        (``conformational_restraint: rmsd``, where it keeps carrying 2^exponent spring constants).
-        ``rmsd_mode`` answers the narrower question of which coordinate the slot holds.
+        True for both ladders: ``rmsd_tolerance_windows`` and ``conformational_restraint: rmsd``.
+        ``rmsd_mode`` is the narrower question of which coordinate the conformational slot carries.
 
         Returns
         -------
@@ -1031,8 +1020,8 @@ class IntermediateStateArgs:
     def rmsd_group_anchors(self, ladder_value):
         """Flat-bottom upper edge and spring constant of every colvar group in one window.
 
-        This is the single definition both the MD ``cv.in`` and the post-analysis energy read, so the
-        Hamiltonian AMBER sampled and the one MBAR scores cannot drift apart.
+        One definition for both the MD ``cv.in`` and the post-analysis energy, so the two cannot
+        drift apart.
 
         Parameters
         ----------
@@ -1065,9 +1054,8 @@ class IntermediateStateArgs:
     def ladder_value_for_label(self, label):
         """Map a conformational state label back onto the exact ladder value it was written from.
 
-        Labels are rounded to 3 decimals (``exponent_conformational_forces_list``), so recomputing
-        2^label would score the force-constant ladder at a spring constant up to ~0.03% off the one
-        the MD ran with. Looking the value up instead keeps the post-analysis Hamiltonian exact.
+        Labels are rounded to 3 decimals, so recomputing 2^label would give a spring constant up to
+        ~0.03% off the one the MD ran with; look the value up instead.
 
         Parameters
         ----------
@@ -1083,8 +1071,7 @@ class IntermediateStateArgs:
         Raises
         ------
         ValueError
-            If no ladder entry rounds to the label, which would mean the schedule and the scored
-            trajectories disagree.
+            If no ladder entry rounds to the label.
         """
         target = round(float(label), 3)
         for value in self.conformational_restraints_forces:

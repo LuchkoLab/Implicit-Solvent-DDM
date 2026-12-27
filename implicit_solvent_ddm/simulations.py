@@ -91,10 +91,8 @@ class Calculation(Job):
         # overrides it from config.system_settings.export_intermediate_files before it
         # schedules each MD / post-analysis job.
         self.export_network = True
-        # Post-analysis only: keep the imin=5 mdout, which means exporting it to the network
-        # output_dir and parsing it from there. Left True here so every existing construction
-        # site keeps current behavior; IntermidateRunner.run() overrides it from
-        # config.system_settings.keep_post_analysis_mdout (default False) before scheduling.
+        # Post-analysis only: keep the imin=5 mdout, i.e. export it and parse it from
+        # output_dir. IntermidateRunner.run() overrides it from config.system_settings.
         self.keep_mdout = True
         self.exec_list = [self.mpi_command]
         # self.exec_list = []
@@ -401,13 +399,9 @@ class Calculation(Job):
         if self.post_analysis:
             # Always land the mdout in the jobStore and RETURN its FileID so the
             # follow-on create_mdout_dataframe can read it via a Toil promise
-            # (readGlobalFile) with no network access.
-            #
-            # The export_file copy to the network output_dir is archival ONLY: warm resume
-            # reads simulation_mdout.parquet.gzip (runner._read_cached_cell), never this
-            # text. With keep_mdout off the follow-on parses the jobStore copy and the
-            # parquet is the sole artifact, so exporting would push ~7.4 MB per evaluation
-            # across the network -- N^2 of them per leg -- only to delete it again.
+            # (readGlobalFile) with no network access. The export_file copy to the network
+            # output_dir is archival only -- warm resume reads the parquet, not this text --
+            # so skip it when either export or keep_mdout is off.
             mdout_ID = fileStore.writeGlobalFile("mdout")
             if self.export_network and self.keep_mdout:
                 fileStore.export_file(

@@ -1,17 +1,11 @@
 """The post-analysis ``mdout`` is deleted once its parquet exists.
 
-An ``imin=5`` re-score prints a 20-line FINAL RESULTS block per frame, so a 10k-frame mdout
-spends ~7.4 MB of text on the 10k energies ``simulation_mdout.parquet.gzip`` stores in ~0.6 MB.
-MBAR needs N^2 of those per leg, which made post-processing ~85% of a finished run's disk
-(measured: 7.3 of 11.6 GB for one beta-cyclodextrin guest).
-
-``os.remove(mdout)`` was the behaviour from 49be875 until f34b778 commented it out while
-debugging a Fortran crash in post-analysis and never restored it. These tests pin the
-restored behaviour and, just as importantly, the two cases that must NOT delete:
+The text is ~12x the parquet that replaces it, and across an N^2 MBAR cross-evaluation it was
+~85% of a finished run's disk (7.3 of 11.6 GB for one beta-cyclodextrin guest). These tests pin
+the delete and the two cases that must NOT delete:
 
 * ``compress=False`` -- no parquet is written, so the text is the only copy on disk.
-* ``mdout_id`` set -- the file came from the Toil jobStore, which owns it (``readGlobalFile``
-  may hand back a hard link into its cache) and writes no network parquet to replace it.
+* ``mdout_id`` set -- the file is Toil's, and no network parquet replaces it.
 
 Run with::
 

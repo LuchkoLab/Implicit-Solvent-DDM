@@ -109,10 +109,9 @@ def band_restraint_energy(rmsd_series, tolerance, force_constant, r1=-10.0, r2=0
 def group_restraint_energy(rmsd_series, anchors, r1=-10.0, r2=0.0, r4=1000.0):
     """Total restraint energy per frame when every colvar group carries its own ``(r3, k)``.
 
-    This is the general form: the tolerance ladder shares ``k`` and scales ``r3`` per group, while
-    the force-constant ladder (``conformational_restraint: rmsd``) fixes ``r3`` per group and walks
-    ``k``. Both go through ``IntermediateStateArgs.rmsd_group_anchors``, the same table the MD
-    ``cv.in`` is rendered from.
+    The general form of :func:`band_restraint_energy`: the tolerance ladder walks ``r3`` at fixed
+    ``k``, the force-constant ladder walks ``k`` at fixed ``r3``. Both build ``anchors`` with
+    ``IntermediateStateArgs.rmsd_group_anchors``, the table the MD ``cv.in`` is rendered from.
 
     Parameters
     ----------
@@ -132,8 +131,7 @@ def group_restraint_energy(rmsd_series, anchors, r1=-10.0, r2=0.0, r4=1000.0):
     Raises
     ------
     ValueError
-        If the groups disagree on frame count, if the series is empty, or if a group has no
-        anchor -- each of which would silently corrupt every window it touches.
+        If the groups disagree on frame count, if the series is empty, or if a group has no anchor.
     """
     lengths = {name: np.asarray(values).size for name, values in rmsd_series.items()}
     if len(set(lengths.values())) > 1:
